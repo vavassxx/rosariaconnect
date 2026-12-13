@@ -459,7 +459,27 @@ func (w *Wallet) CreateTransfer(toPub [crypto.PubKeySize]byte, amount, fee uint6
 	if err := crypto.ValidatePubKey(toPub[:]); err != nil {
 		return types.Tx{}, err
 	}
-	return w.createTx(types.TxTypeTransfer, toPub[:], amount, fee, nil)
+	if amount == 0 {
+		return types.Tx{}, errors.New("wallet: amount must be > 0")
+	}
+	return w.createTxOutputs(types.TxTypeTransfer, []types.TxOutput{{Value: amount, RecipientPubKey: toPub[:]}}, fee, nil)
+}
+
+// CreateMultiTransfer builds and signs a single TRANSFER transaction paying multiple outputs
+// (used for aggregated relay delivery settlements).
+func (w *Wallet) CreateMultiTransfer(outputs []types.TxOutput, fee uint64) (types.Tx, error) {
+	if len(outputs) == 0 {
+		return types.Tx{}, errors.New("wallet: outputs must be non-empty")
+	}
+	for _, out := range outputs {
+		if out.Value == 0 {
+			return types.Tx{}, errors.New("wallet: output value must be > 0")
+		}
+		if err := crypto.ValidatePubKey(out.RecipientPubKey); err != nil {
+			return types.Tx{}, err
+		}
+	}
+	return w.createTxOutputs(types.TxTypeTransfer, outputs, fee, nil)
 }
 
 // CreateBurn builds, signs, and tracks an unconfirmed BURN transaction.
@@ -467,14 +487,22 @@ func (w *Wallet) CreateBurn(amount, fee uint64, memo string) (types.Tx, error) {
 	if len(memo) > 256 {
 		return types.Tx{}, errors.New("wallet: burn memo exceeds 256 bytes")
 	}
-	return w.createTx(types.TxTypeBurn, nil, amount, fee, []byte(memo))
-}
-
-func (w *Wallet) createTx(txType types.TxType, recipient []byte, amount, fee uint64, payload []byte) (types.Tx, error) {
 	if amount == 0 {
 		return types.Tx{}, errors.New("wallet: amount must be > 0")
 	}
-	needed, carry := bits.Add64(amount, fee, 0)
+	return w.createTxOutputs(types.TxTypeBurn, []types.TxOutput{{Value: amount, RecipientPubKey: nil}}, fee, []byte(memo))
+}
+
+func (w *Wallet) createTxOutputs(txType types.TxType, baseOutputs []types.TxOutput, fee uint64, payload []byte) (types.Tx, error) {
+	var totalOut uint64
+	for _, out := range baseOutputs {
+		sum, carry := bits.Add64(totalOut, out.Value, 0)
+		if carry != 0 {
+			return types.Tx{}, errors.New("wallet: output sum overflow")
+		}
+		totalOut = sum
+	}
+	needed, carry := bits.Add64(totalOut, fee, 0)
 	if carry != 0 {
 		return types.Tx{}, errors.New("wallet: amount + fee overflow")
 	}
@@ -508,9 +536,8 @@ func (w *Wallet) createTx(txType types.TxType, recipient []byte, amount, fee uin
 		return types.Tx{}, fmt.Errorf("%w: have %d, need %d", ErrInsufficientFunds, collected, needed)
 	}
 
-	outputs := []types.TxOutput{
-		{Value: amount, RecipientPubKey: recipient},
-	}
+	outputs := make([]types.TxOutput, len(baseOutputs))
+	copy(outputs, baseOutputs)
 	if change := collected - needed; change > 0 {
 		changePub := w.pubOrder[0]
 		outputs = append(outputs, types.TxOutput{Value: change, RecipientPubKey: changePub[:]})
