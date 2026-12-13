@@ -1,0 +1,455 @@
+// Package api implements the versioned RosariaConnect Module Connector API (v1)
+// over HTTP JSON-RPC 2.0 and WebSocket (supporting both TCP and Unix domain sockets).
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/mempool"
+	"github.com/vavassxx/rosariaconnect/internal/p2p"
+	"github.com/vavassxx/rosariaconnect/internal/storage"
+	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
+)
+
+const APIVersion = "v1"
+
+// Config configures the Core API server.
+type Config struct {
+	ListenAddr string // e.g. "127.0.0.1:19778" or "unix:///tmp/rosaria.sock"
+	AuthToken  string // required when binding non-loopback TCP addresses
+	NetworkID  uint32
+	AllowWrite bool // controls SubmitTransaction permission
+}
+
+// RPCRequest is a JSON-RPC 2.0 request envelope.
+type RPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+// RPCResponse is a JSON-RPC 2.0 response envelope.
+type RPCResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id"`
+	Result  any       `json:"result,omitempty"`
+	Error   *RPCError `json:"error,omitempty"`
+}
+
+// RPCError describes a JSON-RPC 2.0 error.
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// Event is pushed over WebSocket for SubscribeBlocks and SubscribeServiceEvents.
+type Event struct {
+	Type    string `json:"type"` // "block" or "service_event"
+	Height  uint64 `json:"height"`
+	Hash    string `json:"hash"`
+	Payload any    `json:"payload,omitempty"`
+}
+
+// Server serves Core API methods without exposing wallet private keys.
+type Server struct {
+	cfg      Config
+	store    *storage.Store
+	pool     *mempool.Pool
+	node     *p2p.Node
+	srv      *http.Server
+	ln       net.Listener
+	upgrader websocket.Upgrader
+
+	subMu sync.Mutex
+	subs  map[*websocket.Conn]string // conn -> topic ("blocks", "services", or "all")
+}
+
+// NewServer creates a Core API server. Non-loopback TCP binds require AuthToken.
+func NewServer(cfg Config, store *storage.Store, pool *mempool.Pool, node *p2p.Node) (*Server, error) {
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:19778"
+	}
+	if !strings.HasPrefix(cfg.ListenAddr, "unix://") && !isLoopbackAddr(cfg.ListenAddr) && cfg.AuthToken == "" {
+		return nil, errors.New("api: non-loopback listen address requires AuthToken")
+	}
+	s := &Server{
+		cfg:   cfg,
+		store: store,
+		pool:  pool,
+		node:  node,
+		subs:  make(map[*websocket.Conn]string),
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(*http.Request) bool { return true },
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/rpc", s.authMiddleware(s.handleRPC))
+	mux.HandleFunc("/v1/ws", s.authMiddleware(s.handleWS))
+	s.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	return s, nil
+}
+
+// Start begins listening on TCP or Unix socket.
+func (s *Server) Start() error {
+	var ln net.Listener
+	var err error
+	if strings.HasPrefix(s.cfg.ListenAddr, "unix://") {
+		sockPath := strings.TrimPrefix(s.cfg.ListenAddr, "unix://")
+		_ = os.Remove(sockPath)
+		ln, err = net.Listen("unix", sockPath)
+	} else {
+		ln, err = net.Listen("tcp", s.cfg.ListenAddr)
+	}
+	if err != nil {
+		return err
+	}
+	s.ln = ln
+	go func() { _ = s.srv.Serve(ln) }()
+	return nil
+}
+
+// Addr returns the bound listener address.
+func (s *Server) Addr() string {
+	if s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+// Close gracefully shuts down the server and closes active WebSocket subscribers.
+func (s *Server) Close(ctx context.Context) error {
+	s.subMu.Lock()
+	for c := range s.subs {
+		_ = c.Close()
+		delete(s.subs, c)
+	}
+	s.subMu.Unlock()
+	if s.srv != nil {
+		return s.srv.Shutdown(ctx)
+	}
+	return nil
+}
+
+// PublishBlock notifies WebSocket subscribers of a newly connected block and its service events.
+func (s *Server) PublishBlock(blk *types.Block) {
+	bh := blk.Header.Hash()
+	hHex := hex.EncodeToString(bh[:])
+	s.broadcastEvent("blocks", Event{
+		Type:   "block",
+		Height: blk.Header.Height,
+		Hash:   hHex,
+	})
+	for i := range blk.Transactions {
+		tx := &blk.Transactions[i]
+		if tx.Type == types.TxTypeServiceAnnouncement || tx.Type == types.TxTypeServiceUpdate {
+			txid := tx.TxID()
+			s.broadcastEvent("services", Event{
+				Type:   "service_event",
+				Height: blk.Header.Height,
+				Hash:   hHex,
+				Payload: map[string]any{
+					"txid": hex.EncodeToString(txid[:]),
+					"type": tx.Type,
+				},
+			})
+		}
+	}
+}
+
+func (s *Server) broadcastEvent(topic string, ev Event) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	for c, subTopic := range s.subs {
+		if subTopic != "all" && subTopic != topic {
+			continue
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := c.WriteMessage(websocket.TextMessage, data); err != nil {
+			_ = c.Close()
+			delete(s.subs, c)
+		}
+	}
+}
+
+func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AuthToken != "" {
+			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.AuthToken)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	topic := r.URL.Query().Get("topic")
+	if topic != "blocks" && topic != "services" {
+		topic = "all"
+	}
+	c, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	s.subMu.Lock()
+	s.subs[c] = topic
+	s.subMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.subMu.Lock()
+			delete(s.subs, c)
+			s.subMu.Unlock()
+			_ = c.Close()
+		}()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req RPCRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024*1024)).Decode(&req); err != nil {
+		writeRPCError(w, nil, -32700, "invalid json")
+		return
+	}
+
+	res, rpcErr := s.dispatch(req.Method, req.Params)
+	w.Header().Set("Content-Type", "application/json")
+	if rpcErr != nil {
+		_ = json.NewEncoder(w).Encode(RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: rpcErr})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(RPCResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+}
+
+func writeRPCError(w http.ResponseWriter, id any, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(RPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   &RPCError{Code: code, Message: msg},
+	})
+}
+
+func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError) {
+	switch method {
+	case "GetNetworkInfo":
+		h, hash := s.store.Tip()
+		state := s.store.StateHash()
+		peers := 0
+		if s.node != nil {
+			peers = s.node.Metrics().PeersCount
+		}
+		return map[string]any{
+			"api_version":    APIVersion,
+			"schema_version": types.CurrentSchemaVersion,
+			"network_id":     s.cfg.NetworkID,
+			"tip_height":     h,
+			"tip_hash":       hex.EncodeToString(hash[:]),
+			"state_hash":     hex.EncodeToString(state[:]),
+			"utxo_count":     s.store.UTXOCount(),
+			"peers_count":    peers,
+		}, nil
+
+	case "GetBlock", "GetBlockHeader":
+		var p struct {
+			Height *uint64 `json:"height"`
+			Hash   string  `json:"hash"`
+		}
+		if len(params) > 0 {
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, &RPCError{Code: -32602, Message: err.Error()}
+			}
+		}
+		var blk types.Block
+		var err error
+		if p.Hash != "" {
+			rawH, decErr := hex.DecodeString(p.Hash)
+			if decErr != nil || len(rawH) != 32 {
+				return nil, &RPCError{Code: -32602, Message: "invalid 32-byte block hash"}
+			}
+			var h types.Hash
+			copy(h[:], rawH)
+			blk, err = s.store.GetBlockByHash(h)
+		} else if p.Height != nil {
+			blk, err = s.store.GetBlockByHeight(*p.Height)
+		} else {
+			tipH, _ := s.store.Tip()
+			blk, err = s.store.GetBlockByHeight(tipH)
+		}
+		if err != nil {
+			return nil, &RPCError{Code: -32004, Message: err.Error()}
+		}
+		bh := blk.Header.Hash()
+		if method == "GetBlockHeader" {
+			return map[string]any{
+				"hash":          hex.EncodeToString(bh[:]),
+				"height":        blk.Header.Height,
+				"previous_hash": hex.EncodeToString(blk.Header.PreviousHash[:]),
+				"merkle_root":   hex.EncodeToString(blk.Header.MerkleRoot[:]),
+				"timestamp":     blk.Header.Timestamp,
+				"bits":          fmt.Sprintf("0x%08x", blk.Header.Bits),
+				"nonce":         blk.Header.Nonce,
+			}, nil
+		}
+		return map[string]any{
+			"hash":      hex.EncodeToString(bh[:]),
+			"height":    blk.Header.Height,
+			"tx_count":  len(blk.Transactions),
+			"block_hex": hex.EncodeToString(blk.MarshalCanonical()),
+		}, nil
+
+	case "GetTransaction":
+		var p struct {
+			TxID string `json:"txid"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		rawID, err := hex.DecodeString(p.TxID)
+		if err != nil || len(rawID) != 32 {
+			return nil, &RPCError{Code: -32602, Message: "invalid 32-byte txid"}
+		}
+		var target types.Hash
+		copy(target[:], rawID)
+		tipH, _ := s.store.Tip()
+		for h := uint64(0); h <= tipH; h++ {
+			blk, err := s.store.GetBlockByHeight(h)
+			if err != nil {
+				continue
+			}
+			for i := range blk.Transactions {
+				if blk.Transactions[i].TxID() == target {
+					return map[string]any{
+						"txid":          p.TxID,
+						"block_height":  h,
+						"confirmations": tipH - h + 1,
+						"tx_hex":        hex.EncodeToString(blk.Transactions[i].MarshalCanonical()),
+					}, nil
+				}
+			}
+		}
+		return nil, &RPCError{Code: -32004, Message: "transaction not found"}
+
+	case "SubmitTransaction":
+		if !s.cfg.AllowWrite {
+			return nil, &RPCError{Code: -32001, Message: "write permission disabled"}
+		}
+		var p struct {
+			TxHex string `json:"tx_hex"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		raw, err := hex.DecodeString(strings.TrimSpace(p.TxHex))
+		if err != nil {
+			return nil, &RPCError{Code: -32602, Message: "invalid tx_hex"}
+		}
+		var tx types.Tx
+		if err := tx.UnmarshalCanonical(raw); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		if err := s.pool.Add(&tx, s.store); err != nil {
+			return nil, &RPCError{Code: -32002, Message: err.Error()}
+		}
+		if s.node != nil {
+			s.node.BroadcastTx(&tx)
+		}
+		txid := tx.TxID()
+		return map[string]any{
+			"txid": hex.EncodeToString(txid[:]),
+		}, nil
+
+	case "GetUTXO":
+		var p struct {
+			PubKey string `json:"pubkey"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		pub, err := crypto.ParsePubKeyHex(p.PubKey)
+		if err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		list := s.store.ListUTXOsForPubKey(pub)
+		out := make([]map[string]any, 0, len(list))
+		for _, u := range list {
+			out = append(out, map[string]any{
+				"txid":        hex.EncodeToString(u.OutPoint.TxID[:]),
+				"vout":        u.OutPoint.Vout,
+				"value":       u.Entry.Value,
+				"height":      u.Entry.Height,
+				"is_coinbase": u.Entry.IsCoinbase,
+			})
+		}
+		return map[string]any{"utxos": out}, nil
+
+	case "EstimateFee":
+		var p struct {
+			TargetWeight uint64 `json:"target_weight"`
+		}
+		if len(params) > 0 {
+			_ = json.Unmarshal(params, &p)
+		}
+		if p.TargetWeight == 0 {
+			p.TargetWeight = 350
+		}
+		return map[string]any{
+			"fee": s.pool.EstimateFee(p.TargetWeight, weight.MinBlockWeight),
+		}, nil
+
+	case "GetPeerInfo":
+		if s.node == nil {
+			return p2p.Metrics{}, nil
+		}
+		return s.node.Metrics(), nil
+
+	default:
+		return nil, &RPCError{Code: -32601, Message: "method not found"}
+	}
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

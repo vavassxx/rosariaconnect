@@ -3,6 +3,7 @@
 package mobile
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
+	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 )
 
 // NewSeed generates a 256-bit seed with a 4-byte SHA-256 checksum encoded as hex.
@@ -193,4 +195,22 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 		return "", err
 	}
 	return string(res), nil
+}
+
+// RemoteNetworkInfoJSON queries GetNetworkInfo on a remote Core API node.
+func RemoteNetworkInfoJSON(endpoint, token string) (string, error) {
+	info, err := rosaria.NewClient(endpoint, token).GetNetworkInfo(context.Background())
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(info)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// RemoteSubmitTx submits a signed canonical transaction hex to a remote Core API node.
+func RemoteSubmitTx(endpoint, token, txHex string) (string, error) {
+	return rosaria.NewClient(endpoint, token).SubmitTransaction(context.Background(), txHex)
 }

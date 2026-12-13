@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/vavassxx/rosariaconnect/internal/api"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
@@ -421,6 +422,9 @@ func cmdNode(args []string) error {
 	dbPath := fs.String("db", "", "SQLite database path")
 	listen := fs.String("listen", "/ip4/0.0.0.0/tcp/19777", "libp2p listen multiaddr")
 	bootstrap := fs.String("bootstrap", "", "comma-separated bootstrap peer multiaddrs")
+	rpcAddr := fs.String("rpc-addr", "127.0.0.1:19778", "Core API listen address (TCP or unix:///path, empty to disable)")
+	rpcToken := fs.String("rpc-token", "", "Core API Bearer auth token")
+	rpcWrite := fs.Bool("rpc-write", true, "allow SubmitTransaction via Core API")
 	devnet := fs.Bool("devnet", false, "run with devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -457,9 +461,28 @@ func cmdNode(args []string) error {
 	}
 	defer node.Close()
 
+	var boundRPC string
+	if *rpcAddr != "" {
+		apiSrv, err := api.NewServer(api.Config{
+			ListenAddr: *rpcAddr,
+			AuthToken:  *rpcToken,
+			NetworkID:  netID,
+			AllowWrite: *rpcWrite,
+		}, st, pool, node)
+		if err != nil {
+			return err
+		}
+		if err := apiSrv.Start(); err != nil {
+			return err
+		}
+		defer apiSrv.Close(context.Background())
+		boundRPC = apiSrv.Addr()
+	}
+
 	if err := printJSON(map[string]any{
 		"network_id": netID,
 		"addrs":      node.Addrs(),
+		"rpc_addr":   boundRPC,
 		"metrics":    node.Metrics(),
 	}); err != nil {
 		return err

@@ -57,9 +57,10 @@
   - Критерий готовности: полное восстановление кошелька из seed/бэкапа, корректная обработка реорганизованных транзакций, тесты без утечки приватных ключей.
   - Заметки: выполнен 2026-12-13; реализован `internal/wallet` (256-бит seed с checksum, HMAC-SHA512 деривация, Argon2id + AES-256-GCM бэкап, статусы `unconfirmed`/`confirmed`/`reorged`, выключенный по умолчанию sniffing, `Summary` с сетью и тикером).
 
-- [ ] **S11 — Core API (Module Connector API) и Go/Rust SDK (Этап 5 спеки)**
+- [x] **S11 — Core API (Module Connector API) и Go/Rust SDK (Этап 5 спеки)**
   - Цель: зафиксировать единую логическую схему Core API (`GetNetworkInfo`, `GetBlock`, `GetBlockHeader`, `GetTransaction`, `SubmitTransaction`, `SubscribeBlocks`, `SubscribeServiceEvents`, `GetUTXO`, `EstimateFee`, `GetPeerInfo`), реализовать транспортные адаптеры (IPC / JSON-RPC + WebSocket, permissions, аутентификация удалённого доступа), выпустить Go SDK и Rust SDK с общими тест-векторами и пример внешнего сервиса.
   - Критерий готовности: стороннее приложение читает цепь и отправляет подписанные через кошелёк запросы без доступа к приватным ключам и без VM/WASM.
+  - Заметки: выполнен 2026-12-13; реализованы `internal/api` (JSON-RPC 2.0 + WebSocket по TCP и Unix socket, Bearer auth, `AllowWrite`), `sdk/go`, `sdk/rust`, `examples/service_echo`, подключение в `rosariad node` и обновлённый Material 3 UI Android-клиента с RPC.
 
 - [ ] **S12 — E2EE-мессенджер: транспорт, сессии и store-and-forward (Этап 6 спеки, ч. 1)**
   - Цель: реализовать отдельный от L1 P2P-слой мессенджера, прямые E2EE-сессии, выбор пользователем relay/mailbox-узлов, короткий TTL, личные сообщения, группы и вложения (вне L1).
