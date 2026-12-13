@@ -66,6 +66,17 @@ func Sign(priv *secp256k1.PrivateKey, msgHash [32]byte) ([SignatureSize]byte, er
 	return out, nil
 }
 
+// ValidatePubKey checks that pubBytes is a valid 33-byte compressed secp256k1 public key.
+func ValidatePubKey(pubBytes []byte) error {
+	if len(pubBytes) != PubKeySize {
+		return fmt.Errorf("crypto: expected %d-byte pubkey, got %d", PubKeySize, len(pubBytes))
+	}
+	if _, err := schnorr.ParsePubKey(pubBytes); err != nil {
+		return fmt.Errorf("crypto: invalid pubkey: %w", err)
+	}
+	return nil
+}
+
 // Verify checks a 64-byte Schnorr signature against a 33-byte compressed public key and 32-byte hash.
 func Verify(pubKey [PubKeySize]byte, msgHash [32]byte, sigBytes [SignatureSize]byte) error {
 	pub, err := schnorr.ParsePubKey(pubKey[:])
