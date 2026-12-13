@@ -244,3 +244,61 @@ func TestThreeNodeSyncGossipAndRestart(t *testing.T) {
 		return nodeA.Metrics().BannedPeers >= 1
 	})
 }
+
+func TestDeepForkRewindSync(t *testing.T) {
+	_, alicePub, _ := crypto.GenerateKey()
+	_, bobPub, _ := crypto.GenerateKey()
+	gen, _ := makeGenesis(alicePub)
+	tmp := t.TempDir()
+
+	stA, err := storage.Open(filepath.Join(tmp, "a.db"), types.NetworkRegtest, gen, ledger.RegtestBlockReward)
+	if err != nil {
+		t.Fatalf("open A: %v", err)
+	}
+	defer stA.Close()
+	stB, err := storage.Open(filepath.Join(tmp, "b.db"), types.NetworkRegtest, gen, ledger.RegtestBlockReward)
+	if err != nil {
+		t.Fatalf("open B: %v", err)
+	}
+	defer stB.Close()
+
+	// Node B mines 18 blocks on branch B; Node A mines 20 blocks on branch A (> 16 blocks fork!).
+	for range 18 {
+		b := mineNextBlock(stB, bobPub, nil)
+		if err := stB.ApplyBlock(&b, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("B apply: %v", err)
+		}
+	}
+	for range 20 {
+		b := mineNextBlock(stA, alicePub, nil)
+		if err := stA.ApplyBlock(&b, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("A apply: %v", err)
+		}
+	}
+
+	ctx := t.Context()
+	nodeA, err := NewNode(ctx, Config{NetworkID: types.NetworkRegtest, BlockReward: ledger.RegtestBlockReward}, stA, mempool.New(mempool.DefaultConfig()))
+	if err != nil {
+		t.Fatalf("NewNode A: %v", err)
+	}
+	defer nodeA.Close()
+
+	nodeB, err := NewNode(ctx, Config{
+		NetworkID:   types.NetworkRegtest,
+		Bootstrap:   []string{nodeA.Addrs()[0]},
+		BlockReward: ledger.RegtestBlockReward,
+	}, stB, mempool.New(mempool.DefaultConfig()))
+	if err != nil {
+		t.Fatalf("NewNode B: %v", err)
+	}
+	defer nodeB.Close()
+
+	waitUntil(t, 10*time.Second, func() bool {
+		hB, hashB := stB.Tip()
+		_, hashA := stA.Tip()
+		return hB == 20 && hashB == hashA
+	})
+	if stA.StateHash() != stB.StateHash() {
+		t.Fatalf("state hash mismatch after deep fork sync")
+	}
+}

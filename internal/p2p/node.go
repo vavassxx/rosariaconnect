@@ -27,6 +27,8 @@ import (
 
 const (
 	maxP2PMsgSize  = 8 * 1024 * 1024 // 8 MiB hard wire cap
+	maxSeenCache   = 10_000
+	streamTimeout  = 10 * time.Second
 	banThreshold   = 100
 	banDuration    = 15 * time.Minute
 	syncBatchLimit = 64
@@ -76,6 +78,7 @@ type Node struct {
 	mu         sync.Mutex
 	seenBlocks map[types.Hash]struct{}
 	seenTxs    map[types.Hash]struct{}
+	syncing    map[peer.ID]bool
 	banScores  map[peer.ID]int
 	banned     map[peer.ID]time.Time
 
@@ -111,15 +114,16 @@ func NewNode(parentCtx context.Context, cfg Config, store *storage.Store, pool *
 		pool:       pool,
 		seenBlocks: make(map[types.Hash]struct{}),
 		seenTxs:    make(map[types.Hash]struct{}),
+		syncing:    make(map[peer.ID]bool),
 		banScores:  make(map[peer.ID]int),
 		banned:     make(map[peer.ID]time.Time),
 	}
 
 	h.SetStreamHandler(n.proto, n.handleStream)
 	h.Network().Notify(&network.NotifyBundle{
-		ConnectedF: func(_ network.Network, conn network.Conn) {
+		ConnectedF: func(net network.Network, conn network.Conn) {
 			pid := conn.RemotePeer()
-			if n.isBanned(pid) {
+			if n.isBanned(pid) || len(net.Peers()) > n.cfg.MaxPeers {
 				_ = conn.Close()
 				return
 			}
@@ -191,11 +195,33 @@ func (n *Node) Metrics() Metrics {
 	}
 }
 
+func (n *Node) markSeenBlockLocked(h types.Hash) bool {
+	if _, seen := n.seenBlocks[h]; seen {
+		return true
+	}
+	if len(n.seenBlocks) >= maxSeenCache {
+		clear(n.seenBlocks)
+	}
+	n.seenBlocks[h] = struct{}{}
+	return false
+}
+
+func (n *Node) markSeenTxLocked(h types.Hash) bool {
+	if _, seen := n.seenTxs[h]; seen {
+		return true
+	}
+	if len(n.seenTxs) >= maxSeenCache {
+		clear(n.seenTxs)
+	}
+	n.seenTxs[h] = struct{}{}
+	return false
+}
+
 // BroadcastBlock marks blk as seen and pushes it to all connected peers.
 func (n *Node) BroadcastBlock(blk *types.Block) {
 	bh := blk.Header.Hash()
 	n.mu.Lock()
-	n.seenBlocks[bh] = struct{}{}
+	n.markSeenBlockLocked(bh)
 	n.mu.Unlock()
 	n.gossip(msgNewBlock, blk.MarshalCanonical(), "")
 }
@@ -204,7 +230,7 @@ func (n *Node) BroadcastBlock(blk *types.Block) {
 func (n *Node) BroadcastTx(tx *types.Tx) {
 	txid := tx.TxID()
 	n.mu.Lock()
-	n.seenTxs[txid] = struct{}{}
+	n.markSeenTxLocked(txid)
 	n.mu.Unlock()
 	n.gossip(msgNewTx, tx.MarshalCanonical(), "")
 }
@@ -235,6 +261,7 @@ func (n *Node) handleStream(s network.Stream) {
 		return
 	}
 
+	_ = s.SetReadDeadline(time.Now().Add(streamTimeout))
 	msgType, payload, err := readFrame(s)
 	if err != nil {
 		n.penalize(pid, 20)
@@ -243,6 +270,7 @@ func (n *Node) handleStream(s network.Stream) {
 
 	switch msgType {
 	case msgStatus:
+		_ = s.SetWriteDeadline(time.Now().Add(streamTimeout))
 		_ = writeFrame(s, msgStatus, n.encodeStatus())
 		_, peerHash, peerWork, err := decodeStatus(payload)
 		if err != nil {
@@ -264,6 +292,7 @@ func (n *Node) handleStream(s network.Stream) {
 		if limit > syncBatchLimit {
 			limit = syncBatchLimit
 		}
+		_ = s.SetWriteDeadline(time.Now().Add(streamTimeout))
 		_ = writeFrame(s, msgBlocks, n.encodeBlocksBatch(fromH, limit))
 
 	case msgNewBlock:
@@ -286,11 +315,10 @@ func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
 	bh := blk.Header.Hash()
 
 	n.mu.Lock()
-	if _, seen := n.seenBlocks[bh]; seen {
+	if n.markSeenBlockLocked(bh) {
 		n.mu.Unlock()
 		return
 	}
-	n.seenBlocks[bh] = struct{}{}
 	n.mu.Unlock()
 
 	if err := pow.CheckWith(&blk.Header, n.cfg.PoWFunc); err != nil {
@@ -327,11 +355,10 @@ func (n *Node) handleIncomingTx(pid peer.ID, payload []byte) {
 	txid := tx.TxID()
 
 	n.mu.Lock()
-	if _, seen := n.seenTxs[txid]; seen {
+	if n.markSeenTxLocked(txid) {
 		n.mu.Unlock()
 		return
 	}
-	n.seenTxs[txid] = struct{}{}
 	n.mu.Unlock()
 
 	if err := n.pool.Add(&tx, n.store); err != nil {
@@ -342,6 +369,19 @@ func (n *Node) handleIncomingTx(pid peer.ID, payload []byte) {
 }
 
 func (n *Node) syncWithPeer(pid peer.ID) {
+	n.mu.Lock()
+	if n.syncing[pid] {
+		n.mu.Unlock()
+		return
+	}
+	n.syncing[pid] = true
+	n.mu.Unlock()
+	defer func() {
+		n.mu.Lock()
+		delete(n.syncing, pid)
+		n.mu.Unlock()
+	}()
+
 	ctx, cancel := context.WithTimeout(n.ctx, 15*time.Second)
 	defer cancel()
 
@@ -349,6 +389,7 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 	if err != nil {
 		return
 	}
+	_ = s.SetDeadline(time.Now().Add(streamTimeout))
 	if err := writeFrame(s, msgStatus, n.encodeStatus()); err != nil {
 		_ = s.Close()
 		return
@@ -368,8 +409,6 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 		return
 	}
 
-	// Start from height 1 if local chain might need a reorg to a fork, or localTip+1 if extending.
-	// Using a rewind of up to syncBatchLimit handles short forks cleanly; fallback to 1 if still unlinked.
 	localH, _ := n.store.Tip()
 	fromH := localH + 1
 	if peerHeight >= localH && localH > 0 {
@@ -385,6 +424,7 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 		if err != nil {
 			return
 		}
+		_ = s2.SetDeadline(time.Now().Add(streamTimeout))
 		var req [12]byte
 		binary.LittleEndian.PutUint64(req[:8], fromH)
 		binary.LittleEndian.PutUint32(req[8:12], syncBatchLimit)
@@ -406,6 +446,7 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 		if len(blocks) == 0 {
 			return
 		}
+		rewound := false
 		for i := range blocks {
 			if err := pow.CheckWith(&blocks[i].Header, n.cfg.PoWFunc); err != nil {
 				n.penalize(pid, 100)
@@ -416,8 +457,9 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 				continue
 			}
 			if errors.Is(err, storage.ErrInvalidChainLink) && fromH > 1 {
-				// Deeper fork than 16 blocks: rewind to 1.
+				// Deeper fork than 16 blocks: rewind to 1 without advancing fromH.
 				fromH = 1
+				rewound = true
 				break
 			}
 			if err != nil {
@@ -428,7 +470,9 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 			n.pool.RemoveConfirmed(blocks[i].Transactions)
 			n.pool.Revalidate(n.store)
 		}
-		fromH += uint64(len(blocks))
+		if !rewound {
+			fromH += uint64(len(blocks))
+		}
 	}
 }
 

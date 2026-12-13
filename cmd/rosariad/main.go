@@ -29,30 +29,29 @@ import (
 // Fixed regtest genesis pubkey (secp256k1 generator point G, compressed).
 const regtestGenesisPubHex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 
-func regtestGenesis() (types.Block, error) {
+func genesisForNetwork(netID uint32) (types.Block, error) {
 	pub, err := parsePubKeyHex(regtestGenesisPubHex)
 	if err != nil {
 		return types.Block{}, err
 	}
 	cb := types.Tx{
 		Version:   types.CurrentSchemaVersion,
-		NetworkID: types.NetworkRegtest,
+		NetworkID: netID,
 		Type:      types.TxTypeCoinbase,
-		Inputs:    []types.TxInput{{Signature: []byte("RosariaConnect Regtest Genesis")}},
+		Inputs:    []types.TxInput{{Signature: []byte("RosariaConnect Genesis")}},
 		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: pub[:]}},
 	}
-	txs := []types.Tx{cb}
 	txids := []types.Hash{cb.TxID()}
 	return types.Block{
 		Header: types.BlockHeader{
 			Version:    types.CurrentSchemaVersion,
-			NetworkID:  types.NetworkRegtest,
+			NetworkID:  netID,
 			Height:     0,
-			MerkleRoot: types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, txids),
+			MerkleRoot: types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
 			Timestamp:  1765650000,
 			Bits:       pow.RegtestBits,
 		},
-		Transactions: txs,
+		Transactions: []types.Tx{cb},
 	}, nil
 }
 
@@ -60,7 +59,7 @@ func openRegtestStore(dbPath string) (*storage.Store, error) {
 	if dbPath == "" {
 		return nil, errors.New("--db is required")
 	}
-	gen, err := regtestGenesis()
+	gen, err := genesisForNetwork(types.NetworkRegtest)
 	if err != nil {
 		return nil, err
 	}
@@ -437,27 +436,9 @@ func cmdNode(args []string) error {
 		powFn = pow.HashArgon2id
 	}
 
-	pub, err := parsePubKeyHex(regtestGenesisPubHex)
+	gen, err := genesisForNetwork(netID)
 	if err != nil {
 		return err
-	}
-	cb := types.Tx{
-		Version:   types.CurrentSchemaVersion,
-		NetworkID: netID,
-		Type:      types.TxTypeCoinbase,
-		Inputs:    []types.TxInput{{Signature: []byte("RosariaConnect Genesis")}},
-		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: pub[:]}},
-	}
-	gen := types.Block{
-		Header: types.BlockHeader{
-			Version:    types.CurrentSchemaVersion,
-			NetworkID:  netID,
-			Height:     0,
-			MerkleRoot: types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, []types.Hash{cb.TxID()}),
-			Timestamp:  1765650000,
-			Bits:       pow.RegtestBits,
-		},
-		Transactions: []types.Tx{cb},
 	}
 
 	st, err := storage.Open(*dbPath, netID, gen, ledger.RegtestBlockReward)

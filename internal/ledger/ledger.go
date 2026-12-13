@@ -12,12 +12,16 @@ import (
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
 )
 
 // RegtestBlockReward is the placeholder block subsidy for regtest (50 RSRIA).
 const RegtestBlockReward uint64 = 50 * types.Coin
 
-const maxCoinbaseDataLen = 100
+const (
+	maxCoinbaseDataLen = 100
+	maxBurnPayloadLen  = 256
+)
 
 var (
 	ErrUnsupportedTxType  = errors.New("ledger: unsupported transaction type")
@@ -30,6 +34,9 @@ var (
 	ErrInvalidBlock       = errors.New("ledger: invalid block")
 	ErrInvalidAmount      = errors.New("ledger: invalid or overflowing amount")
 	ErrInvalidService     = errors.New("ledger: invalid service announcement or update")
+	ErrLockTimeNotReached = errors.New("ledger: transaction lock_time not reached")
+	ErrPayloadTooLarge    = errors.New("ledger: payload not allowed or exceeds limit")
+	ErrWeightExceeded     = errors.New("ledger: transaction or block weight exceeds limit")
 )
 
 // ServiceRecord holds the on-chain state of a registered service.
@@ -206,15 +213,32 @@ func safeAdd(a, b uint64) (uint64, error) {
 // ValidateTx validates a non-coinbase transaction against the current UTXO set
 // without mutating it, returning the implied fee and burned amount.
 func (u *UTXOSet) ValidateTx(tx *types.Tx, expectedNetworkID uint32) (fee uint64, burned uint64, err error) {
+	return u.ValidateTxAtHeight(tx, expectedNetworkID, ^uint64(0))
+}
+
+// ValidateTxAtHeight validates a non-coinbase transaction at blockHeight (enforcing LockTime).
+func (u *UTXOSet) ValidateTxAtHeight(tx *types.Tx, expectedNetworkID uint32, blockHeight uint64) (fee uint64, burned uint64, err error) {
 	if tx.Version != types.CurrentSchemaVersion {
 		return 0, 0, fmt.Errorf("%w: got %d, want %d", ErrVersionMismatch, tx.Version, types.CurrentSchemaVersion)
 	}
 	if tx.NetworkID != expectedNetworkID {
 		return 0, 0, fmt.Errorf("%w: got %d, want %d", ErrNetworkMismatch, tx.NetworkID, expectedNetworkID)
 	}
+	if tx.LockTime > 0 && tx.LockTime > blockHeight {
+		return 0, 0, fmt.Errorf("%w: lock_time %d > height %d", ErrLockTimeNotReached, tx.LockTime, blockHeight)
+	}
+	if weight.TxWeight(tx) > weight.MaxTxWeight {
+		return 0, 0, fmt.Errorf("%w: tx weight %d > %d", ErrWeightExceeded, weight.TxWeight(tx), weight.MaxTxWeight)
+	}
 	if tx.Type != types.TxTypeTransfer && tx.Type != types.TxTypeBurn &&
 		tx.Type != types.TxTypeServiceAnnouncement && tx.Type != types.TxTypeServiceUpdate {
 		return 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedTxType, tx.Type)
+	}
+	if tx.Type == types.TxTypeTransfer && len(tx.Payload) > 0 {
+		return 0, 0, fmt.Errorf("%w: TRANSFER must not carry payload", ErrPayloadTooLarge)
+	}
+	if tx.Type == types.TxTypeBurn && len(tx.Payload) > maxBurnPayloadLen {
+		return 0, 0, fmt.Errorf("%w: BURN payload %d > %d", ErrPayloadTooLarge, len(tx.Payload), maxBurnPayloadLen)
 	}
 	if len(tx.Inputs) == 0 {
 		return 0, 0, fmt.Errorf("%w: empty inputs", ErrInvalidAmount)
@@ -414,7 +438,7 @@ func (u *UTXOSet) applyTx(tx *types.Tx, height uint64, isCoinbase bool) {
 	}
 }
 
-func validateCoinbase(cb *types.Tx, expectedNetworkID uint32, maxReward uint64) error {
+func validateCoinbase(cb *types.Tx, expectedNetworkID uint32, height uint64, maxReward uint64) error {
 	if cb.Version != types.CurrentSchemaVersion {
 		return fmt.Errorf("%w: coinbase version %d", ErrVersionMismatch, cb.Version)
 	}
@@ -424,11 +448,20 @@ func validateCoinbase(cb *types.Tx, expectedNetworkID uint32, maxReward uint64) 
 	if cb.Type != types.TxTypeCoinbase {
 		return fmt.Errorf("%w: first tx must be coinbase", ErrInvalidCoinbase)
 	}
+	if len(cb.Payload) != 0 {
+		return fmt.Errorf("%w: coinbase must not carry payload", ErrPayloadTooLarge)
+	}
 	if len(cb.Inputs) != 1 || !cb.Inputs[0].PrevOut.IsZero() || len(cb.Inputs[0].PubKey) != 0 {
 		return fmt.Errorf("%w: malformed coinbase input", ErrInvalidCoinbase)
 	}
 	if len(cb.Inputs[0].Signature) > maxCoinbaseDataLen {
 		return fmt.Errorf("%w: coinbase data too long", ErrInvalidCoinbase)
+	}
+	// BIP-34 style height commitment prevents duplicate coinbase TxIDs across blocks.
+	if height > 0 {
+		if len(cb.Inputs[0].Signature) < 8 || binary.LittleEndian.Uint64(cb.Inputs[0].Signature[:8]) != height {
+			return fmt.Errorf("%w: coinbase must commit to block height %d", ErrInvalidCoinbase, height)
+		}
 	}
 	if len(cb.Outputs) == 0 {
 		return fmt.Errorf("%w: coinbase has no outputs", ErrInvalidCoinbase)
@@ -465,6 +498,9 @@ func (u *UTXOSet) ApplyBlock(blk *types.Block, expectedNetworkID uint32, blockRe
 	if len(blk.Transactions) == 0 {
 		return fmt.Errorf("%w: empty block", ErrInvalidBlock)
 	}
+	if w := weight.BlockWeight(blk); w > weight.MaxBlockWeightCeiling {
+		return fmt.Errorf("%w: block weight %d > %d", ErrWeightExceeded, w, weight.MaxBlockWeightCeiling)
+	}
 
 	txids := make([]types.Hash, len(blk.Transactions))
 	seenTx := make(map[types.Hash]struct{}, len(blk.Transactions))
@@ -485,7 +521,7 @@ func (u *UTXOSet) ApplyBlock(blk *types.Block, expectedNetworkID uint32, blockRe
 	var totalFees uint64
 	for i := 1; i < len(blk.Transactions); i++ {
 		tx := &blk.Transactions[i]
-		fee, _, err := staged.ValidateTx(tx, expectedNetworkID)
+		fee, _, err := staged.ValidateTxAtHeight(tx, expectedNetworkID, blk.Header.Height)
 		if err != nil {
 			return fmt.Errorf("tx %d: %w", i, err)
 		}
@@ -501,8 +537,15 @@ func (u *UTXOSet) ApplyBlock(blk *types.Block, expectedNetworkID uint32, blockRe
 		return err
 	}
 	cb := &blk.Transactions[0]
-	if err := validateCoinbase(cb, expectedNetworkID, maxReward); err != nil {
+	if err := validateCoinbase(cb, expectedNetworkID, blk.Header.Height, maxReward); err != nil {
 		return err
+	}
+	// BIP-30 guard: coinbase TxID must not overwrite an existing unspent output.
+	cbID := cb.TxID()
+	for vout := range cb.Outputs {
+		if _, dup := staged.entries[types.OutPoint{TxID: cbID, Vout: uint32(vout)}]; dup {
+			return fmt.Errorf("%w: duplicate coinbase outpoint", ErrInvalidCoinbase)
+		}
 	}
 	staged.applyTx(cb, blk.Header.Height, true)
 

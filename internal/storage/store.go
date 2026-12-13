@@ -16,6 +16,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
 	_ "modernc.org/sqlite"
 )
 
@@ -143,7 +144,7 @@ func (s *Store) ListUTXOsForPubKey(pub [crypto.PubKeySize]byte) []ledger.OwnedUT
 func (s *Store) ValidateTx(tx *types.Tx) (fee uint64, burned uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.utxo.ValidateTx(tx, s.networkID)
+	return s.utxo.ValidateTxAtHeight(tx, s.networkID, s.tipHeight+1)
 }
 
 // ApplyBlock indexes blk and, if it extends the active tip or creates a heavier branch,
@@ -202,8 +203,11 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 		return nil
 	}
 
-	// Side branch with <= work: store header/block in index without switching tip.
+	// Side branch with <= work: validate structural integrity before indexing.
 	if newWork.Cmp(s.tipWork) <= 0 {
+		if err := validateBlockStructure(blk); err != nil {
+			return err
+		}
 		_, err := s.db.Exec(
 			`INSERT INTO block_index (hash, height, prev_hash, chainwork, raw, in_main) VALUES (?, ?, ?, ?, ?, 0)`,
 			blkHash[:], encodeUint64(blk.Header.Height), blk.Header.PreviousHash[:], encodeWork(newWork), blk.MarshalCanonical(),
@@ -214,6 +218,26 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 	// Side branch has strictly greater cumulative work -> reorg!
 	_ = prevInMain
 	return s.reorgTo(blk, blkHash, newWork, blockReward)
+}
+
+func validateBlockStructure(blk *types.Block) error {
+	if blk.Header.Version != types.CurrentSchemaVersion {
+		return fmt.Errorf("%w: block version %d", ledger.ErrVersionMismatch, blk.Header.Version)
+	}
+	if len(blk.Transactions) == 0 {
+		return fmt.Errorf("%w: empty block", ledger.ErrInvalidBlock)
+	}
+	if w := weight.BlockWeight(blk); w > weight.MaxBlockWeightCeiling {
+		return fmt.Errorf("%w: block weight %d > %d", ledger.ErrWeightExceeded, w, weight.MaxBlockWeightCeiling)
+	}
+	txids := make([]types.Hash, len(blk.Transactions))
+	for i := range blk.Transactions {
+		txids[i] = blk.Transactions[i].TxID()
+	}
+	if want := types.ComputeMerkleRoot(blk.Header.NetworkID, blk.Header.Version, txids); blk.Header.MerkleRoot != want {
+		return fmt.Errorf("%w: merkle root mismatch", ledger.ErrInvalidBlock)
+	}
+	return nil
 }
 
 func (s *Store) getIndexMeta(h types.Hash) (height uint64, work *big.Int, inMain bool, err error) {

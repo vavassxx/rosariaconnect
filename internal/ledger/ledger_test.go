@@ -236,3 +236,54 @@ func TestDoubleSpendAndReplayProtection(t *testing.T) {
 		t.Fatalf("expected ErrMissingUTXO after spend, got %v", err)
 	}
 }
+
+func TestConsensusHardeningGuards(t *testing.T) {
+	priv, pub, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	u := NewUTXOSet()
+	cb1 := makeCoinbase(types.NetworkRegtest, 1, pub, RegtestBlockReward)
+	b1 := makeBlock(types.NetworkRegtest, 1, types.Hash{}, []types.Tx{cb1})
+	if err := u.ApplyBlock(&b1, types.NetworkRegtest, RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock b1: %v", err)
+	}
+	utxo := types.OutPoint{TxID: cb1.TxID(), Vout: 0}
+
+	// 1. Coinbase without height commitment at height > 0 must fail (BIP-34).
+	badCB := makeCoinbase(types.NetworkRegtest, 99, pub, RegtestBlockReward)
+	badB2 := makeBlock(types.NetworkRegtest, 2, b1.Header.Hash(), []types.Tx{badCB})
+	if err := u.ApplyBlock(&badB2, types.NetworkRegtest, RegtestBlockReward); !errors.Is(err, ErrInvalidCoinbase) {
+		t.Fatalf("expected ErrInvalidCoinbase for missing height commitment, got %v", err)
+	}
+
+	// 2. TRANSFER with non-empty Payload must fail.
+	payloadTx := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeTransfer,
+		Inputs:    []types.TxInput{{PrevOut: utxo, PubKey: pub[:]}},
+		Outputs:   []types.TxOutput{{Value: 49 * types.Coin, RecipientPubKey: pub[:]}},
+		Payload:   []byte("unwanted data"),
+	}
+	signTx(t, &payloadTx, priv)
+	if _, _, err := u.ValidateTx(&payloadTx, types.NetworkRegtest); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for TRANSFER payload, got %v", err)
+	}
+
+	// 3. LockTime > blockHeight must fail in block application.
+	lockedTx := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeTransfer,
+		Inputs:    []types.TxInput{{PrevOut: utxo, PubKey: pub[:]}},
+		Outputs:   []types.TxOutput{{Value: 49 * types.Coin, RecipientPubKey: pub[:]}},
+		LockTime:  10,
+	}
+	signTx(t, &lockedTx, priv)
+	cb2 := makeCoinbase(types.NetworkRegtest, 2, pub, RegtestBlockReward+1*types.Coin)
+	b2Locked := makeBlock(types.NetworkRegtest, 2, b1.Header.Hash(), []types.Tx{cb2, lockedTx})
+	if err := u.ApplyBlock(&b2Locked, types.NetworkRegtest, RegtestBlockReward); !errors.Is(err, ErrLockTimeNotReached) {
+		t.Fatalf("expected ErrLockTimeNotReached, got %v", err)
+	}
+}
