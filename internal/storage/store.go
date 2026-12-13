@@ -115,6 +115,13 @@ func (s *Store) GetUTXO(op types.OutPoint) (ledger.UTXOEntry, bool) {
 	return s.utxo.Get(op)
 }
 
+// ListUTXOsForPubKey returns all unspent outputs owned by pub, sorted deterministically.
+func (s *Store) ListUTXOsForPubKey(pub [crypto.PubKeySize]byte) []ledger.OwnedUTXO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.utxo.ListForPubKey(pub)
+}
+
 // ValidateTx validates a transaction against the current UTXO state without mutating storage.
 func (s *Store) ValidateTx(tx *types.Tx) (fee uint64, burned uint64, err error) {
 	s.mu.Lock()

@@ -67,6 +67,29 @@ func (u *UTXOSet) Insert(op types.OutPoint, entry UTXOEntry) {
 	u.entries[op] = entry
 }
 
+// OwnedUTXO pairs an OutPoint with its UTXOEntry.
+type OwnedUTXO struct {
+	OutPoint types.OutPoint
+	Entry    UTXOEntry
+}
+
+// ListForPubKey returns all UTXOs owned by pub, deterministically sorted by OutPoint.
+func (u *UTXOSet) ListForPubKey(pub [crypto.PubKeySize]byte) []OwnedUTXO {
+	var res []OwnedUTXO
+	for op, e := range u.entries {
+		if e.PubKey == pub {
+			res = append(res, OwnedUTXO{OutPoint: op, Entry: e})
+		}
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if cmp := bytes.Compare(res[i].OutPoint.TxID[:], res[j].OutPoint.TxID[:]); cmp != 0 {
+			return cmp < 0
+		}
+		return res[i].OutPoint.Vout < res[j].OutPoint.Vout
+	})
+	return res
+}
+
 // Clone returns an independent copy of the UTXOSet.
 func (u *UTXOSet) Clone() *UTXOSet {
 	c := &UTXOSet{
