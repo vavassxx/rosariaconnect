@@ -3,12 +3,17 @@
 package mobile
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
+	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 )
 
@@ -105,4 +110,87 @@ func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, f
 func ValidateAddress(pubHex string) error {
 	_, err := crypto.ParsePubKeyHex(pubHex)
 	return err
+}
+
+// MineNextBlock explicitly mines a single block on chainDBPath for the wallet's primary address.
+// Uses Argon2id for devnet (NetworkTestnet) and sha256d for regtest.
+func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, error) {
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	netID := w.Summary().NetworkID
+	st, err := storage.OpenNetwork(chainDBPath, netID)
+	if err != nil {
+		return "", err
+	}
+	defer st.Close()
+
+	powFn := pow.HashSHA256d
+	if netID == types.NetworkTestnet {
+		powFn = pow.HashArgon2id
+	}
+
+	tipH, tipHash := st.Tip()
+	nextH := tipH + 1
+	nextBits, prevTS, err := st.ExpectedNextBits()
+	if err != nil {
+		return "", err
+	}
+	ts := uint64(time.Now().Unix())
+	if ts < prevTS {
+		ts = prevTS
+	}
+
+	minerPub := w.PrimaryAddress()
+	var hbuf [8]byte
+	binary.LittleEndian.PutUint64(hbuf[:], nextH)
+	cb := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: netID,
+		Type:      types.TxTypeCoinbase,
+		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
+		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: minerPub[:]}},
+	}
+
+	txs := []types.Tx{cb}
+	txids := []types.Hash{cb.TxID()}
+	blk := types.Block{
+		Header: types.BlockHeader{
+			Version:      types.CurrentSchemaVersion,
+			NetworkID:    netID,
+			Height:       nextH,
+			PreviousHash: tipHash,
+			MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
+			Timestamp:    ts,
+			Bits:         nextBits,
+		},
+		Transactions: txs,
+	}
+
+	start := time.Now()
+	pow.SolveWith(&blk.Header, powFn)
+	elapsedMs := time.Since(start).Milliseconds()
+
+	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
+		return "", err
+	}
+	if err := w.Sync(st, nil); err != nil {
+		return "", err
+	}
+
+	blkHash := blk.Header.Hash()
+	state := st.StateHash()
+	res, err := json.Marshal(map[string]any{
+		"height":     blk.Header.Height,
+		"hash":       hex.EncodeToString(blkHash[:]),
+		"nonce":      blk.Header.Nonce,
+		"elapsed_ms": elapsedMs,
+		"state_hash": hex.EncodeToString(state[:]),
+		"balance":    w.Summary().Balance,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(res), nil
 }

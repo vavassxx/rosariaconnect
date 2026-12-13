@@ -83,12 +83,35 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val mineBtn = Button(this).apply {
+            text = "Mine Block (Devnet)"
+            setOnClickListener {
+                val pass = passInput.text.toString()
+                isEnabled = false
+                output.text = "Mining block with Argon2id..."
+                Thread {
+                    val msg = try {
+                        val backup = walletFile.readBytes()
+                        val res = Mobile.mineNextBlock(backup, pass, chainDbFile.absolutePath)
+                        "Mined Block:\n$res"
+                    } catch (e: Exception) {
+                        "Mining error: ${e.message}"
+                    }
+                    runOnUiThread {
+                        output.text = msg
+                        isEnabled = true
+                    }
+                }.start()
+            }
+        }
+
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
             addView(passInput)
             addView(createBtn)
             addView(syncBtn)
+            addView(mineBtn)
             addView(toInput)
             addView(amountInput)
             addView(sendBtn)

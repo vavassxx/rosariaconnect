@@ -74,7 +74,11 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: android
           GOARCH: arm64
-        run: go build ./pkg/mobile ./cmd/rosaria-wallet
+        run: |
+          mkdir -p dist
+          go build -ldflags="-checklinkname=0" -o dist/rosariad-android-arm64 ./cmd/rosariad
+          go build -o dist/rosaria-wallet-android-arm64 ./cmd/rosaria-wallet
+          go build ./pkg/mobile
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

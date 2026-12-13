@@ -41,4 +41,13 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	if err != nil || len(synced) == 0 {
 		t.Fatalf("SyncSummaryJSON: %v", err)
 	}
+
+	// Verify explicit block mining via mobile facade (regtest for fast test execution).
+	regSeed, _ := NewSeed()
+	regBK, _ := CreateEncryptedWallet(regSeed, "p", int64(types.NetworkRegtest))
+	regDB := filepath.Join(t.TempDir(), "reg.db")
+	mined, err := MineNextBlock(regBK, "p", regDB)
+	if err != nil || len(mined) == 0 {
+		t.Fatalf("MineNextBlock: %v", err)
+	}
 }
