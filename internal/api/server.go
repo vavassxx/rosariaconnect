@@ -135,6 +135,13 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
+// SubscriberCount returns the number of active WebSocket subscribers.
+func (s *Server) SubscriberCount() int {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	return len(s.subs)
+}
+
 // Close gracefully shuts down the server and closes active WebSocket subscribers.
 func (s *Server) Close(ctx context.Context) error {
 	s.subMu.Lock()

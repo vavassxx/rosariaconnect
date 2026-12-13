@@ -110,6 +110,11 @@ func TestCoreAPIRPCAuthAndWebSocket(t *testing.T) {
 	}
 	defer conn.Close()
 
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.SubscriberCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	gen, _ := storage.DefaultGenesis(types.NetworkRegtest)
 	_ = pub
 	_ = ledger.RegtestBlockReward
