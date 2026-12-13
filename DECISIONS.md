@@ -6,7 +6,7 @@
 
 | Область | Решение | Статус |
 |---|---|---|
-| Язык Core | Go (`github.com/vavass/rosariaconnect`) | **ЗАДАНО** |
+| Язык Core | Go (`github.com/vavassxx/rosariaconnect`) | **ЗАДАНО** |
 | Лицензия | GNU General Public License v3.0 (GPL-3.0) | **ЗАДАНО** |
 | Тикер и бренд | `RosariaConnect` / `RSRIA` (рабочее имя; уникальность требует доп. проверки до публичного запуска) | **ЗАДАНО** |
 | Смарт-контракты / VM | Отсутствуют; WASM/WASI не предусматривается | **ЗАДАНО** |

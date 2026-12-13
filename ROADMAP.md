@@ -3,12 +3,12 @@
 После каждого этапа с кодом выполняются `gofmt -l .` (пусто), `go vet ./...`, `go test ./...`, коммит и push в `dev`, затем остановка до подтверждения пользователя.
 
 - [x] **S0 — Инициализация репозитория и документации (Bootstrap)**
-  - Цель: создать git-репозиторий с ветками `master` и `dev`, перенести спецификацию в `docs/SPEC.md`, оформить `README.md`, `LICENSE` (GPL-3.0), `.gitignore`, `AGENTS.md`, `DECISIONS.md`, `ROADMAP.md`, настроить публичный GitHub-репозиторий `vavass/rosariaconnect`.
+  - Цель: создать git-репозиторий с ветками `master` и `dev`, перенести спецификацию в `docs/SPEC.md`, оформить `README.md`, `LICENSE` (GPL-3.0), `.gitignore`, `AGENTS.md`, `DECISIONS.md`, `ROADMAP.md`, настроить публичный GitHub-репозиторий `vavassxx/rosariaconnect`.
   - Критерий готовности: ветки `master` и `dev` запушены на `origin`, документация этапа 0 зафиксирована.
   - Заметки: выполнен 2026-12-13; правила Ponytail зафиксированы в `AGENTS.md`, так как плагин отсутствует в среде агента.
 
 - [ ] **S1 — Базовые типы, канонический кодек и криптография**
-  - Цель: инициализировать `go.mod` (`github.com/vavass/rosariaconnect`), описать `.proto`-схемы в `proto/`, реализовать `internal/codec` (канонический wire-профиль поверх `protowire` с проверкой `decode -> re-encode -> bytes.Equal`), `internal/crypto` (BIP-340 Schnorr на `secp256k1`, tagged SHA-256 с доменным разделением по `network_id` и версии схемы) и `internal/types` (`Tx`, `Input`, `Output`, `BlockHeader`, `Block`, `txid`, `merkle_root`).
+  - Цель: инициализировать `go.mod` (`github.com/vavassxx/rosariaconnect`), описать `.proto`-схемы в `proto/`, реализовать `internal/codec` (канонический wire-профиль поверх `protowire` с проверкой `decode -> re-encode -> bytes.Equal`), `internal/crypto` (BIP-340 Schnorr на `secp256k1`, tagged SHA-256 с доменным разделением по `network_id` и версии схемы) и `internal/types` (`Tx`, `Input`, `Output`, `BlockHeader`, `Block`, `txid`, `merkle_root`).
   - Критерий готовности: юнит-тесты и тестовые векторы в `testdata/` проходят, `gofmt`/`go vet`/`go test` зелёные.
 
 - [ ] **S2 — UTXO и правила валидации**
