@@ -45,6 +45,39 @@ func CompactToTarget(bits uint32) *big.Int {
 	return t
 }
 
+// TargetToCompact converts a positive big.Int target to a Bitcoin-style compact 32-bit representation.
+func TargetToCompact(target *big.Int) uint32 {
+	if target == nil || target.Sign() <= 0 {
+		return 0
+	}
+	b := target.Bytes()
+	size := uint32(len(b))
+	var compact uint32
+	if size <= 3 {
+		compact = uint32(target.Uint64()) << (8 * (3 - size))
+	} else {
+		bn := new(big.Int).Rsh(target, uint(8*(size-3)))
+		compact = uint32(bn.Uint64())
+	}
+	if compact&0x00800000 != 0 {
+		compact >>= 8
+		size++
+	}
+	return compact | (size << 24)
+}
+
+var two256 = new(big.Int).Lsh(big.NewInt(1), 256)
+
+// BlockWork computes floor(2^256 / (target + 1)) for compact bits.
+func BlockWork(bits uint32) (*big.Int, error) {
+	target := CompactToTarget(bits)
+	if target.Sign() <= 0 {
+		return nil, ErrInvalidPoW
+	}
+	denom := new(big.Int).Add(target, big.NewInt(1))
+	return new(big.Int).Div(two256, denom), nil
+}
+
 // HashSHA256d computes double-SHA256 over the canonical block header bytes (regtest placeholder).
 func HashSHA256d(h *types.BlockHeader) [32]byte {
 	raw := h.MarshalCanonical()

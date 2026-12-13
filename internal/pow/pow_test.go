@@ -49,6 +49,20 @@ func TestPoWSolveCheckAndVector(t *testing.T) {
 	if err := CheckWith(&hBad, HashArgon2id); !errors.Is(err, ErrInvalidPoW) {
 		t.Fatalf("expected ErrInvalidPoW for zero target, got %v", err)
 	}
+
+	// TargetToCompact round-trip and BlockWork sanity.
+	rt := TargetToCompact(CompactToTarget(RegtestBits))
+	if rt != RegtestBits {
+		t.Fatalf("TargetToCompact round-trip: got 0x%08x, want 0x%08x", rt, RegtestBits)
+	}
+	wEasy, err := BlockWork(RegtestBits)
+	if err != nil || wEasy.Sign() <= 0 {
+		t.Fatalf("BlockWork(RegtestBits): %v", err)
+	}
+	wHard, err := BlockWork(0x1d00ffff)
+	if err != nil || wHard.Cmp(wEasy) <= 0 {
+		t.Fatalf("expected harder target to produce greater work")
+	}
 }
 
 func BenchmarkSHA256d(b *testing.B) {

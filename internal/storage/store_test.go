@@ -231,3 +231,104 @@ func TestCrashRecoveryAndAtomicity(t *testing.T) {
 		t.Fatalf("state hash mismatch after crash recovery")
 	}
 }
+
+func TestChainworkAndReorg(t *testing.T) {
+	alicePriv, alicePub, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey alice: %v", err)
+	}
+	_, bobPub, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey bob: %v", err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "reorg.db")
+	cb0 := makeCoinbaseTx(types.NetworkRegtest, 0, alicePub, ledger.RegtestBlockReward)
+	genesis := makeTestBlock(types.NetworkRegtest, 0, types.Hash{}, []types.Tx{cb0})
+
+	s, err := Open(dbPath, types.NetworkRegtest, genesis, ledger.RegtestBlockReward)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	genUTXO := types.OutPoint{TxID: cb0.TxID(), Vout: 0}
+
+	// Branch A: Block A1 sends 10 RSRIA to Bob.
+	txA1 := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeTransfer,
+		Inputs:    []types.TxInput{{PrevOut: genUTXO, PubKey: alicePub[:]}},
+		Outputs: []types.TxOutput{
+			{Value: 10 * types.Coin, RecipientPubKey: bobPub[:]},
+			{Value: 39 * types.Coin, RecipientPubKey: alicePub[:]},
+		},
+	}
+	shA1, _ := txA1.SigHash(0)
+	sigA1, _ := crypto.Sign(alicePriv, shA1)
+	txA1.Inputs[0].Signature = sigA1[:]
+
+	cbA1 := makeCoinbaseTx(types.NetworkRegtest, 1, alicePub, ledger.RegtestBlockReward+1*types.Coin)
+	blkA1 := makeTestBlock(types.NetworkRegtest, 1, genesis.Header.Hash(), []types.Tx{cbA1, txA1})
+	if err := s.ApplyBlock(&blkA1, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock A1: %v", err)
+	}
+	bobUTXO := types.OutPoint{TxID: txA1.TxID(), Vout: 0}
+	if _, ok := s.GetUTXO(bobUTXO); !ok {
+		t.Fatalf("expected Bob UTXO on branch A")
+	}
+
+	// Branch B: Block B1 from genesis (same work -> stays on A1).
+	txB1 := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeTransfer,
+		Inputs:    []types.TxInput{{PrevOut: genUTXO, PubKey: alicePub[:]}},
+		Outputs:   []types.TxOutput{{Value: 49 * types.Coin, RecipientPubKey: alicePub[:]}},
+	}
+	shB1, _ := txB1.SigHash(0)
+	sigB1, _ := crypto.Sign(alicePriv, shB1)
+	txB1.Inputs[0].Signature = sigB1[:]
+
+	cbB1 := makeCoinbaseTx(types.NetworkRegtest, 1, bobPub, ledger.RegtestBlockReward+1*types.Coin)
+	blkB1 := makeTestBlock(types.NetworkRegtest, 1, genesis.Header.Hash(), []types.Tx{cbB1, txB1})
+	if err := s.ApplyBlock(&blkB1, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock B1: %v", err)
+	}
+	if h, hash := s.Tip(); h != 1 || hash != blkA1.Header.Hash() {
+		t.Fatalf("expected equal-work fork to keep A1, got (%d, %x)", h, hash)
+	}
+
+	// Branch B extends with B2 -> heavier chainwork triggers reorg to B2.
+	cbB2 := makeCoinbaseTx(types.NetworkRegtest, 2, bobPub, ledger.RegtestBlockReward)
+	blkB2 := makeTestBlock(types.NetworkRegtest, 2, blkB1.Header.Hash(), []types.Tx{cbB2})
+	if err := s.ApplyBlock(&blkB2, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock B2 (reorg): %v", err)
+	}
+
+	if h, hash := s.Tip(); h != 2 || hash != blkB2.Header.Hash() {
+		t.Fatalf("expected tip (2, B2), got (%d, %x)", h, hash)
+	}
+	if _, ok := s.GetUTXO(bobUTXO); ok {
+		t.Fatalf("expected Bob UTXO from disconnected branch A1 to be removed")
+	}
+	b1Out := types.OutPoint{TxID: txB1.TxID(), Vout: 0}
+	if _, ok := s.GetUTXO(b1Out); !ok {
+		t.Fatalf("expected txB1 UTXO from connected branch B to be present")
+	}
+
+	// Reopen DB and verify tip, tipWork, and stateHash persist after reorg.
+	wantWork := s.TipWork()
+	wantState := s.StateHash()
+	_ = s.Close()
+
+	s2, err := Open(dbPath, types.NetworkRegtest, genesis, ledger.RegtestBlockReward)
+	if err != nil {
+		t.Fatalf("Reopen after reorg: %v", err)
+	}
+	defer s2.Close()
+	if s2.TipWork().Cmp(wantWork) != 0 || s2.StateHash() != wantState {
+		t.Fatalf("reorged state mismatch after reopen")
+	}
+}

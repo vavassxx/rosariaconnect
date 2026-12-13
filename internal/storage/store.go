@@ -1,5 +1,5 @@
 // Package storage provides crash-safe SQLite persistence for RosariaConnect blocks,
-// UTXO state, and chain metadata using pure-Go modernc.org/sqlite (no cgo).
+// UTXO state, chainwork index, undo logs, and atomic chain reorganizations.
 package storage
 
 import (
@@ -8,21 +8,24 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	_ "modernc.org/sqlite"
 )
 
-const currentDBSchemaVersion = 1
+const currentDBSchemaVersion = 2
 
 var (
 	ErrUnsupportedSchema = errors.New("storage: unsupported database schema version")
 	ErrNetworkMismatch   = errors.New("storage: database network_id mismatch")
 	ErrGenesisMismatch   = errors.New("storage: database genesis hash mismatch")
-	ErrInvalidChainLink  = errors.New("storage: block does not extend current tip")
+	ErrInvalidChainLink  = errors.New("storage: block does not link to known chain")
+	ErrDuplicateBlock    = errors.New("storage: block already exists")
 	ErrNotFound          = errors.New("storage: not found")
 )
 
@@ -33,12 +36,11 @@ type Store struct {
 	networkID uint32
 	tipHeight uint64
 	tipHash   types.Hash
+	tipWork   *big.Int
 	utxo      *ledger.UTXOSet
 }
 
 // Open opens or initializes a RosariaConnect SQLite database at dbPath.
-// On a fresh database, it applies schema migrations and commits genesis as block 0.
-// On an existing database, it verifies networkID and genesis hash and restores the UTXO set.
 func Open(dbPath string, networkID uint32, genesis types.Block, genesisReward uint64) (*Store, error) {
 	if genesis.Header.Height != 0 || genesis.Header.PreviousHash != (types.Hash{}) {
 		return nil, fmt.Errorf("%w: invalid genesis header", ErrGenesisMismatch)
@@ -51,7 +53,6 @@ func Open(dbPath string, networkID uint32, genesis types.Block, genesisReward ui
 	if err != nil {
 		return nil, fmt.Errorf("storage: open sqlite: %w", err)
 	}
-	// Single-writer constraint prevents SQLITE_BUSY across goroutines.
 	db.SetMaxOpenConns(1)
 
 	if err := configurePragmas(db); err != nil {
@@ -66,6 +67,7 @@ func Open(dbPath string, networkID uint32, genesis types.Block, genesisReward ui
 	s := &Store{
 		db:        db,
 		networkID: networkID,
+		tipWork:   new(big.Int),
 		utxo:      ledger.NewUTXOSet(),
 	}
 	if err := s.initOrLoad(genesis, genesisReward); err != nil {
@@ -87,11 +89,18 @@ func (s *Store) Close() error {
 	return err
 }
 
-// Tip returns the current chain height and block hash.
+// Tip returns the current active chain height and block hash.
 func (s *Store) Tip() (uint64, types.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.tipHeight, s.tipHash
+}
+
+// TipWork returns a copy of the cumulative chainwork of the active tip.
+func (s *Store) TipWork() *big.Int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return new(big.Int).Set(s.tipWork)
 }
 
 // StateHash returns the deterministic UTXO state hash of the current tip.
@@ -129,31 +138,212 @@ func (s *Store) ValidateTx(tx *types.Tx) (fee uint64, burned uint64, err error) 
 	return s.utxo.ValidateTx(tx, s.networkID)
 }
 
-// ApplyBlock validates blk as the next block on top of the current tip and commits it atomically.
+// ApplyBlock indexes blk and, if it extends the active tip or creates a heavier branch,
+// atomically validates and switches the active chain and UTXO state.
 func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if blk.Header.Height != s.tipHeight+1 || blk.Header.PreviousHash != s.tipHash {
-		return fmt.Errorf("%w: got height=%d prev=%x, want height=%d prev=%x",
-			ErrInvalidChainLink, blk.Header.Height, blk.Header.PreviousHash, s.tipHeight+1, s.tipHash)
+	if blk.Header.NetworkID != s.networkID {
+		return fmt.Errorf("%w: got %d, want %d", ErrNetworkMismatch, blk.Header.NetworkID, s.networkID)
+	}
+	blkHash := blk.Header.Hash()
+	work, err := pow.BlockWork(blk.Header.Bits)
+	if err != nil {
+		return err
+	}
+
+	var exists int
+	if err := s.db.QueryRow(`SELECT 1 FROM block_index WHERE hash = ?`, blkHash[:]).Scan(&exists); err == nil {
+		return ErrDuplicateBlock
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	prevHeight, prevWork, prevInMain, err := s.getIndexMeta(blk.Header.PreviousHash)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("%w: unknown parent %x", ErrInvalidChainLink, blk.Header.PreviousHash)
+		}
+		return err
+	}
+	if blk.Header.Height != prevHeight+1 {
+		return fmt.Errorf("%w: got height=%d, want %d", ErrInvalidChainLink, blk.Header.Height, prevHeight+1)
+	}
+
+	newWork := new(big.Int).Add(prevWork, work)
+
+	// Fast path: extends current active tip.
+	if blk.Header.PreviousHash == s.tipHash {
+		staged := s.utxo.Clone()
+		undoData := buildUndo(staged, blk)
+		if err := staged.ApplyBlock(blk, s.networkID, blockReward); err != nil {
+			return err
+		}
+		if err := s.commitExtend(blk, blkHash, newWork, undoData); err != nil {
+			return err
+		}
+		s.utxo = staged
+		s.tipHeight = blk.Header.Height
+		s.tipHash = blkHash
+		s.tipWork = newWork
+		return nil
+	}
+
+	// Side branch with <= work: store header/block in index without switching tip.
+	if newWork.Cmp(s.tipWork) <= 0 {
+		_, err := s.db.Exec(
+			`INSERT INTO block_index (hash, height, prev_hash, chainwork, raw, in_main) VALUES (?, ?, ?, ?, ?, 0)`,
+			blkHash[:], encodeUint64(blk.Header.Height), blk.Header.PreviousHash[:], encodeWork(newWork), blk.MarshalCanonical(),
+		)
+		return err
+	}
+
+	// Side branch has strictly greater cumulative work -> reorg!
+	_ = prevInMain
+	return s.reorgTo(blk, blkHash, newWork, blockReward)
+}
+
+func (s *Store) getIndexMeta(h types.Hash) (height uint64, work *big.Int, inMain bool, err error) {
+	var hBytes, wBytes []byte
+	var mainFlag int
+	err = s.db.QueryRow(`SELECT height, chainwork, in_main FROM block_index WHERE hash = ?`, h[:]).Scan(&hBytes, &wBytes, &mainFlag)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, false, ErrNotFound
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
+	if len(hBytes) != 8 || len(wBytes) != 32 {
+		return 0, nil, false, errors.New("storage: corrupt block_index row")
+	}
+	return binary.LittleEndian.Uint64(hBytes), new(big.Int).SetBytes(wBytes), mainFlag != 0, nil
+}
+
+func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.Int, undoData []byte) error {
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
+		`INSERT INTO block_index (hash, height, prev_hash, chainwork, raw, in_main) VALUES (?, ?, ?, ?, ?, 1)`,
+		blkHash[:], encodeUint64(blk.Header.Height), blk.Header.PreviousHash[:], encodeWork(newWork), blk.MarshalCanonical(),
+	); err != nil {
+		return err
+	}
+	if err := connectBlockTx(tx, blk, blkHash, newWork, undoData); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) reorgTo(newTip *types.Block, newTipHash types.Hash, newTipWork *big.Int, blockReward uint64) error {
+	// Walk back from newTip.PreviousHash until we hit an in_main block (the LCA).
+	type indexedBlock struct {
+		blk  types.Block
+		hash types.Hash
+		work *big.Int
+	}
+	var toConnect []indexedBlock
+	toConnect = append(toConnect, indexedBlock{blk: *newTip, hash: newTipHash, work: newTipWork})
+
+	curHash := newTip.Header.PreviousHash
+	var lcaHeight uint64
+	for {
+		var hBytes, prevBytes, wBytes, raw []byte
+		var inMain int
+		err := s.db.QueryRow(`SELECT height, prev_hash, chainwork, raw, in_main FROM block_index WHERE hash = ?`, curHash[:]).
+			Scan(&hBytes, &prevBytes, &wBytes, &raw, &inMain)
+		if err != nil {
+			return err
+		}
+		h := binary.LittleEndian.Uint64(hBytes)
+		if inMain != 0 {
+			lcaHeight = h
+			break
+		}
+		var b types.Block
+		if err := b.UnmarshalCanonical(raw); err != nil {
+			return err
+		}
+		toConnect = append(toConnect, indexedBlock{
+			blk:  b,
+			hash: curHash,
+			work: new(big.Int).SetBytes(wBytes),
+		})
+		copy(curHash[:], prevBytes)
+	}
+	// Reverse toConnect so it runs from LCA+1 to newTip.
+	for i, j := 0, len(toConnect)-1; i < j; i, j = i+1, j-1 {
+		toConnect[i], toConnect[j] = toConnect[j], toConnect[i]
+	}
+
+	// Collect active blocks to disconnect from s.tipHeight down to lcaHeight+1.
+	var toDisconnect []indexedBlock
+	for h := s.tipHeight; h > lcaHeight; h-- {
+		var hashBytes, raw []byte
+		err := s.db.QueryRow(`SELECT hash, raw FROM blocks WHERE height = ?`, encodeUint64(h)).Scan(&hashBytes, &raw)
+		if err != nil {
+			return err
+		}
+		var b types.Block
+		if err := b.UnmarshalCanonical(raw); err != nil {
+			return err
+		}
+		var bh types.Hash
+		copy(bh[:], hashBytes)
+		toDisconnect = append(toDisconnect, indexedBlock{blk: b, hash: bh})
 	}
 
 	staged := s.utxo.Clone()
-	if err := staged.ApplyBlock(blk, s.networkID, blockReward); err != nil {
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Store the new tip block in block_index (initially in_main=0, updated on connect).
+	if _, err := tx.Exec(
+		`INSERT INTO block_index (hash, height, prev_hash, chainwork, raw, in_main) VALUES (?, ?, ?, ?, ?, 0)`,
+		newTipHash[:], encodeUint64(newTip.Header.Height), newTip.Header.PreviousHash[:], encodeWork(newTipWork), newTip.MarshalCanonical(),
+	); err != nil {
 		return err
 	}
 
-	if err := s.commitBlock(blk, staged); err != nil {
+	for i := range toDisconnect {
+		if err := disconnectBlockTx(tx, staged, &toDisconnect[i].blk, toDisconnect[i].hash); err != nil {
+			return err
+		}
+	}
+
+	for i := range toConnect {
+		item := &toConnect[i]
+		undoData := buildUndo(staged, &item.blk)
+		if err := staged.ApplyBlock(&item.blk, s.networkID, blockReward); err != nil {
+			return fmt.Errorf("reorg connect height %d: %w", item.blk.Header.Height, err)
+		}
+		if err := connectBlockTx(tx, &item.blk, item.hash, item.work, undoData); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE block_index SET in_main = 1 WHERE hash = ?`, item.hash[:]); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
 		return err
 	}
+
 	s.utxo = staged
-	s.tipHeight = blk.Header.Height
-	s.tipHash = blk.Header.Hash()
+	s.tipHeight = newTip.Header.Height
+	s.tipHash = newTipHash
+	s.tipWork = newTipWork
 	return nil
 }
 
-// GetBlockByHeight loads and canonically decodes a block at height.
+// GetBlockByHeight loads and canonically decodes a block on the active chain at height.
 func (s *Store) GetBlockByHeight(height uint64) (types.Block, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -173,13 +363,13 @@ func (s *Store) GetBlockByHeight(height uint64) (types.Block, error) {
 	return blk, nil
 }
 
-// GetBlockByHash loads and canonically decodes a block by its header hash.
+// GetBlockByHash loads and canonically decodes any indexed block by its header hash.
 func (s *Store) GetBlockByHash(h types.Hash) (types.Block, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var raw []byte
-	err := s.db.QueryRow(`SELECT raw FROM blocks WHERE hash = ?`, h[:]).Scan(&raw)
+	err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, h[:]).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return types.Block{}, ErrNotFound
 	}
@@ -216,13 +406,17 @@ func migrate(db *sql.DB) error {
 	if ver > currentDBSchemaVersion {
 		return fmt.Errorf("%w: db=%d supported=%d", ErrUnsupportedSchema, ver, currentDBSchemaVersion)
 	}
-	if ver == 0 {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback() }()
+	if ver == currentDBSchemaVersion {
+		return nil
+	}
 
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if ver == 0 {
 		stmts := []string{
 			`CREATE TABLE IF NOT EXISTS meta (
 				key TEXT PRIMARY KEY,
@@ -242,14 +436,102 @@ func migrate(db *sql.DB) error {
 				is_coinbase INTEGER NOT NULL,
 				PRIMARY KEY (txid, vout)
 			);`,
-			fmt.Sprintf(`PRAGMA user_version = %d;`, currentDBSchemaVersion),
 		}
 		for _, stmt := range stmts {
 			if _, err := tx.Exec(stmt); err != nil {
 				return fmt.Errorf("storage: migrate v1: %w", err)
 			}
 		}
-		if err := tx.Commit(); err != nil {
+		ver = 1
+	}
+
+	if ver == 1 {
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS block_index (
+				hash BLOB PRIMARY KEY,
+				height BLOB NOT NULL,
+				prev_hash BLOB NOT NULL,
+				chainwork BLOB NOT NULL,
+				raw BLOB NOT NULL,
+				in_main INTEGER NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS undo (
+				hash BLOB PRIMARY KEY,
+				data BLOB NOT NULL
+			);`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("storage: migrate v2: %w", err)
+			}
+		}
+		if err := backfillIndexFromBlocks(tx); err != nil {
+			return fmt.Errorf("storage: backfill v2: %w", err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentDBSchemaVersion)); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func backfillIndexFromBlocks(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT hash, raw FROM blocks`)
+	if err != nil {
+		return err
+	}
+	type rowData struct {
+		hash types.Hash
+		blk  types.Block
+		raw  []byte
+	}
+	var all []rowData
+	for rows.Next() {
+		var hBytes, raw []byte
+		if err := rows.Scan(&hBytes, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var b types.Block
+		if err := b.UnmarshalCanonical(raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var h types.Hash
+		copy(h[:], hBytes)
+		all = append(all, rowData{hash: h, blk: b, raw: raw})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	// Sort by height ascending to accumulate chainwork.
+	for i := 0; i < len(all); i++ {
+		for j := i + 1; j < len(all); j++ {
+			if all[j].blk.Header.Height < all[i].blk.Header.Height {
+				all[i], all[j] = all[j], all[i]
+			}
+		}
+	}
+	cumWork := new(big.Int)
+	for _, r := range all {
+		w, err := pow.BlockWork(r.blk.Header.Bits)
+		if err != nil {
+			return err
+		}
+		cumWork = new(big.Int).Add(cumWork, w)
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO block_index (hash, height, prev_hash, chainwork, raw, in_main) VALUES (?, ?, ?, ?, ?, 1)`,
+			r.hash[:], encodeUint64(r.blk.Header.Height), r.blk.Header.PreviousHash[:], encodeWork(cumWork), r.raw,
+		); err != nil {
+			return err
+		}
+	}
+	if len(all) > 0 {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('tip_work', ?)`, encodeWork(cumWork)); err != nil {
 			return err
 		}
 	}
@@ -266,12 +548,17 @@ func (s *Store) initOrLoad(genesis types.Block, genesisReward uint64) error {
 		if err := staged.ApplyBlock(&genesis, s.networkID, genesisReward); err != nil {
 			return fmt.Errorf("storage: invalid genesis block: %w", err)
 		}
-		if err := s.initGenesis(genesis, genesisHash); err != nil {
+		genWork, err := pow.BlockWork(genesis.Header.Bits)
+		if err != nil {
+			return err
+		}
+		if err := s.initGenesis(genesis, genesisHash, genWork); err != nil {
 			return err
 		}
 		s.utxo = staged
 		s.tipHeight = 0
 		s.tipHash = genesisHash
+		s.tipWork = genWork
 		return nil
 	}
 	if err != nil {
@@ -289,23 +576,27 @@ func (s *Store) initOrLoad(genesis types.Block, genesisReward uint64) error {
 		return ErrGenesisMismatch
 	}
 
-	var tipHBytes, tipHashBytes []byte
+	var tipHBytes, tipHashBytes, tipWorkBytes []byte
 	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'tip_height'`).Scan(&tipHBytes); err != nil {
 		return err
 	}
 	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'tip_hash'`).Scan(&tipHashBytes); err != nil {
 		return err
 	}
-	if len(tipHBytes) != 8 || len(tipHashBytes) != 32 {
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'tip_work'`).Scan(&tipWorkBytes); err != nil {
+		return err
+	}
+	if len(tipHBytes) != 8 || len(tipHashBytes) != 32 || len(tipWorkBytes) != 32 {
 		return errors.New("storage: corrupt tip metadata")
 	}
 	s.tipHeight = binary.LittleEndian.Uint64(tipHBytes)
 	copy(s.tipHash[:], tipHashBytes)
+	s.tipWork = new(big.Int).SetBytes(tipWorkBytes)
 
 	return s.loadUTXOs()
 }
 
-func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash) error {
+func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash, genWork *big.Int) error {
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -317,29 +608,25 @@ func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash) error {
 	if _, err := tx.Exec(`INSERT INTO meta (key, value) VALUES ('network_id', ?), ('genesis_hash', ?)`, netBuf[:], genesisHash[:]); err != nil {
 		return err
 	}
-	if err := writeBlockTx(tx, &genesis, genesisHash); err != nil {
+	if _, err := tx.Exec(
+		`INSERT INTO block_index (hash, height, prev_hash, chainwork, raw, in_main) VALUES (?, ?, ?, ?, ?, 1)`,
+		genesisHash[:], encodeUint64(0), genesis.Header.PreviousHash[:], encodeWork(genWork), genesis.MarshalCanonical(),
+	); err != nil {
+		return err
+	}
+	if err := connectBlockTx(tx, &genesis, genesisHash, genWork, encodeUndo(nil)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) commitBlock(blk *types.Block, _ *ledger.UTXOSet) error {
-	tx, err := s.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if err := writeBlockTx(tx, blk, blk.Header.Hash()); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func writeBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash) error {
+func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *big.Int, undoData []byte) error {
 	hBytes := encodeUint64(blk.Header.Height)
 	raw := blk.MarshalCanonical()
 	if _, err := tx.Exec(`INSERT INTO blocks (height, hash, raw) VALUES (?, ?, ?)`, hBytes, blkHash[:], raw); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO undo (hash, data) VALUES (?, ?)`, blkHash[:], undoData); err != nil {
 		return err
 	}
 
@@ -376,10 +663,127 @@ func writeBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash) error {
 		}
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('tip_height', ?), ('tip_hash', ?)`, hBytes, blkHash[:]); err != nil {
+	if _, err := tx.Exec(
+		`INSERT OR REPLACE INTO meta (key, value) VALUES ('tip_height', ?), ('tip_hash', ?), ('tip_work', ?)`,
+		hBytes, blkHash[:], encodeWork(cumWork),
+	); err != nil {
 		return err
 	}
 	return nil
+}
+
+func disconnectBlockTx(tx *sql.Tx, staged *ledger.UTXOSet, blk *types.Block, blkHash types.Hash) error {
+	var undoData []byte
+	if err := tx.QueryRow(`SELECT data FROM undo WHERE hash = ?`, blkHash[:]).Scan(&undoData); err != nil {
+		return fmt.Errorf("storage: missing undo for %x: %w", blkHash, err)
+	}
+	spent, err := decodeUndo(undoData)
+	if err != nil {
+		return err
+	}
+
+	// Remove outputs created by this block.
+	for i := range blk.Transactions {
+		t := &blk.Transactions[i]
+		txid := t.TxID()
+		for vout, out := range t.Outputs {
+			if len(out.RecipientPubKey) == 0 {
+				continue
+			}
+			op := types.OutPoint{TxID: txid, Vout: uint32(vout)}
+			staged.Remove(op)
+			if _, err := tx.Exec(`DELETE FROM utxos WHERE txid = ? AND vout = ?`, txid[:], vout); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Restore outputs spent by this block.
+	for _, s := range spent {
+		staged.Insert(s.OutPoint, s.Entry)
+		cbFlag := 0
+		if s.Entry.IsCoinbase {
+			cbFlag = 1
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO utxos (txid, vout, value, pubkey, height, is_coinbase) VALUES (?, ?, ?, ?, ?, ?)`,
+			s.OutPoint.TxID[:], s.OutPoint.Vout, encodeUint64(s.Entry.Value), s.Entry.PubKey[:], encodeUint64(s.Entry.Height), cbFlag,
+		); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`DELETE FROM blocks WHERE height = ?`, encodeUint64(blk.Header.Height)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE block_index SET in_main = 0 WHERE hash = ?`, blkHash[:]); err != nil {
+		return err
+	}
+	return nil
+}
+
+func buildUndo(preBlock *ledger.UTXOSet, blk *types.Block) []byte {
+	var spent []ledger.OwnedUTXO
+	for i := 1; i < len(blk.Transactions); i++ {
+		for _, in := range blk.Transactions[i].Inputs {
+			if e, ok := preBlock.Get(in.PrevOut); ok {
+				spent = append(spent, ledger.OwnedUTXO{OutPoint: in.PrevOut, Entry: e})
+			}
+		}
+	}
+	return encodeUndo(spent)
+}
+
+const undoRecordSize = 32 + 4 + 8 + crypto.PubKeySize + 8 + 1
+
+func encodeUndo(spent []ledger.OwnedUTXO) []byte {
+	buf := make([]byte, 4+len(spent)*undoRecordSize)
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(spent)))
+	off := 4
+	for _, s := range spent {
+		copy(buf[off:off+32], s.OutPoint.TxID[:])
+		off += 32
+		binary.LittleEndian.PutUint32(buf[off:off+4], s.OutPoint.Vout)
+		off += 4
+		binary.LittleEndian.PutUint64(buf[off:off+8], s.Entry.Value)
+		off += 8
+		copy(buf[off:off+crypto.PubKeySize], s.Entry.PubKey[:])
+		off += crypto.PubKeySize
+		binary.LittleEndian.PutUint64(buf[off:off+8], s.Entry.Height)
+		off += 8
+		if s.Entry.IsCoinbase {
+			buf[off] = 1
+		}
+		off++
+	}
+	return buf
+}
+
+func decodeUndo(buf []byte) ([]ledger.OwnedUTXO, error) {
+	if len(buf) < 4 {
+		return nil, errors.New("storage: truncated undo header")
+	}
+	count := binary.LittleEndian.Uint32(buf[:4])
+	if len(buf) != 4+int(count)*undoRecordSize {
+		return nil, errors.New("storage: corrupt undo length")
+	}
+	out := make([]ledger.OwnedUTXO, count)
+	off := 4
+	for i := uint32(0); i < count; i++ {
+		copy(out[i].OutPoint.TxID[:], buf[off:off+32])
+		off += 32
+		out[i].OutPoint.Vout = binary.LittleEndian.Uint32(buf[off : off+4])
+		off += 4
+		out[i].Entry.Value = binary.LittleEndian.Uint64(buf[off : off+8])
+		off += 8
+		copy(out[i].Entry.PubKey[:], buf[off:off+crypto.PubKeySize])
+		off += crypto.PubKeySize
+		out[i].Entry.Height = binary.LittleEndian.Uint64(buf[off : off+8])
+		off += 8
+		out[i].Entry.IsCoinbase = buf[off] != 0
+		off++
+	}
+	return out, nil
 }
 
 func (s *Store) loadUTXOs() error {
@@ -421,6 +825,12 @@ func encodeUint64(v uint64) []byte {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], v)
 	return b[:]
+}
+
+func encodeWork(w *big.Int) []byte {
+	buf := make([]byte, 32)
+	w.FillBytes(buf)
+	return buf
 }
 
 func bytesEqual32(a []byte, b types.Hash) bool {

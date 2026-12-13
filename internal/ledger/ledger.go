@@ -67,6 +67,11 @@ func (u *UTXOSet) Insert(op types.OutPoint, entry UTXOEntry) {
 	u.entries[op] = entry
 }
 
+// Remove deletes an entry from the UTXO set (used during block rollback on reorg).
+func (u *UTXOSet) Remove(op types.OutPoint) {
+	delete(u.entries, op)
+}
+
 // OwnedUTXO pairs an OutPoint with its UTXOEntry.
 type OwnedUTXO struct {
 	OutPoint types.OutPoint
