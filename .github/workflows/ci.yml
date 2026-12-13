@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, master]
+  pull_request:
+    branches: [dev, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Run go vet
+        run: go vet ./...
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+
+  build-desktop:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build rosariad and rosaria-wallet
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -o "dist/rosariad-${GOOS}-${GOARCH}" ./cmd/rosariad
+          go build -trimpath -o "dist/rosaria-wallet-${GOOS}-${GOARCH}" ./cmd/rosaria-wallet
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rosariaconnect-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+
+  build-android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check pure-Go Android cross-compile
+        env:
+          CGO_ENABLED: "0"
+          GOOS: android
+          GOARCH: arm64
+        run: go build ./pkg/mobile ./cmd/rosariad ./cmd/rosaria-wallet
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK and gomobile
+        run: |
+          sdkmanager "platforms;android-34" "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go get golang.org/x/mobile/bind
+          gomobile init
+      - name: Build Android AAR
+        run: |
+          mkdir -p dist
+          gomobile bind -v -target=android/arm64 -androidapi 26 -o dist/rosaria-mobile.aar ./pkg/mobile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rosariaconnect-android-aar
+          path: dist/rosaria-mobile.aar

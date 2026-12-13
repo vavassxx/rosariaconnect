@@ -116,4 +116,21 @@ func TestDAASimulations(t *testing.T) {
 	if btcManip == startBits {
 		t.Fatalf("expected AdjustBitcoinStyle to be skewed by endpoint manipulation")
 	}
+
+	// 5. Overflow resistance: huge uint64 timestamps and intervals must not wrap or panic.
+	huge := make([]uint64, p.Window)
+	for i := range huge {
+		huge[i] = uint64(i) * (1 << 56)
+	}
+	for _, fn := range []func([]uint64, uint32, Params) (uint32, error){
+		AdjustBitcoinStyle, AdjustTrimmedWindow, AdjustMedianStep,
+	} {
+		got, err := fn(huge, startBits, p)
+		if err != nil {
+			t.Fatalf("huge timestamps failed: %v", err)
+		}
+		if pow.CompactToTarget(got).Cmp(pow.CompactToTarget(p.PowLimitBits)) > 0 {
+			t.Fatalf("huge timestamps exceeded powLimit")
+		}
+	}
 }

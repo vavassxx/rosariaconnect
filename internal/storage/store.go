@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/daa"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -28,22 +29,37 @@ var (
 	ErrGenesisMismatch   = errors.New("storage: database genesis hash mismatch")
 	ErrInvalidChainLink  = errors.New("storage: block does not link to known chain")
 	ErrDuplicateBlock    = errors.New("storage: block already exists")
+	ErrInvalidDifficulty = errors.New("storage: block bits do not match DAA target")
+	ErrInvalidTimestamp  = errors.New("storage: block timestamp precedes parent")
 	ErrNotFound          = errors.New("storage: not found")
 )
+
+// Options configures consensus PoW and DAA enforcement on Store.
+type Options struct {
+	PoWFunc   pow.HashFunc
+	DAAParams *daa.Params
+}
 
 // Store manages persistent chain state in SQLite with a single-writer lock.
 type Store struct {
 	mu        sync.Mutex
 	db        *sql.DB
 	networkID uint32
+	powFn     pow.HashFunc
+	daaParams *daa.Params
 	tipHeight uint64
 	tipHash   types.Hash
 	tipWork   *big.Int
 	utxo      *ledger.UTXOSet
 }
 
-// Open opens or initializes a RosariaConnect SQLite database at dbPath.
+// Open opens or initializes a RosariaConnect SQLite database at dbPath with default regtest PoW.
 func Open(dbPath string, networkID uint32, genesis types.Block, genesisReward uint64) (*Store, error) {
+	return OpenWithOptions(dbPath, networkID, genesis, genesisReward, Options{})
+}
+
+// OpenWithOptions opens or initializes a RosariaConnect SQLite database with custom PoW/DAA rules.
+func OpenWithOptions(dbPath string, networkID uint32, genesis types.Block, genesisReward uint64, opts Options) (*Store, error) {
 	if genesis.Header.Height != 0 || genesis.Header.PreviousHash != (types.Hash{}) {
 		return nil, fmt.Errorf("%w: invalid genesis header", ErrGenesisMismatch)
 	}
@@ -66,9 +82,15 @@ func Open(dbPath string, networkID uint32, genesis types.Block, genesisReward ui
 		return nil, err
 	}
 
+	powFn := opts.PoWFunc
+	if powFn == nil {
+		powFn = pow.HashSHA256d
+	}
 	s := &Store{
 		db:        db,
 		networkID: networkID,
+		powFn:     powFn,
+		daaParams: opts.DAAParams,
 		tipWork:   new(big.Int),
 		utxo:      ledger.NewUTXOSet(),
 	}
@@ -156,6 +178,9 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 	if blk.Header.NetworkID != s.networkID {
 		return fmt.Errorf("%w: got %d, want %d", ErrNetworkMismatch, blk.Header.NetworkID, s.networkID)
 	}
+	if err := pow.CheckWith(&blk.Header, s.powFn); err != nil {
+		return err
+	}
 	blkHash := blk.Header.Hash()
 	work, err := pow.BlockWork(blk.Header.Bits)
 	if err != nil {
@@ -178,6 +203,11 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 	}
 	if blk.Header.Height != prevHeight+1 {
 		return fmt.Errorf("%w: got height=%d, want %d", ErrInvalidChainLink, blk.Header.Height, prevHeight+1)
+	}
+	if s.daaParams != nil {
+		if err := s.validateDAA(blk); err != nil {
+			return err
+		}
 	}
 
 	newWork := new(big.Int).Add(prevWork, work)
@@ -236,6 +266,48 @@ func validateBlockStructure(blk *types.Block) error {
 	}
 	if want := types.ComputeMerkleRoot(blk.Header.NetworkID, blk.Header.Version, txids); blk.Header.MerkleRoot != want {
 		return fmt.Errorf("%w: merkle root mismatch", ledger.ErrInvalidBlock)
+	}
+	return nil
+}
+
+func (s *Store) validateDAA(blk *types.Block) error {
+	p := *s.daaParams
+	var prevRaw []byte
+	if err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, blk.Header.PreviousHash[:]).Scan(&prevRaw); err != nil {
+		return err
+	}
+	var prevBlk types.Block
+	if err := prevBlk.UnmarshalCanonical(prevRaw); err != nil {
+		return err
+	}
+	if blk.Header.Timestamp < prevBlk.Header.Timestamp {
+		return fmt.Errorf("%w: %d < %d", ErrInvalidTimestamp, blk.Header.Timestamp, prevBlk.Header.Timestamp)
+	}
+
+	wantBits := prevBlk.Header.Bits
+	if daa.IsAdjustmentHeight(blk.Header.Height, p.Window) {
+		timestamps := make([]uint64, p.Window)
+		curHash := blk.Header.PreviousHash
+		for i := int(p.Window) - 1; i >= 0; i-- {
+			var raw []byte
+			if err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, curHash[:]).Scan(&raw); err != nil {
+				return err
+			}
+			var b types.Block
+			if err := b.UnmarshalCanonical(raw); err != nil {
+				return err
+			}
+			timestamps[i] = b.Header.Timestamp
+			curHash = b.Header.PreviousHash
+		}
+		var err error
+		wantBits, err = daa.AdjustTrimmedWindow(timestamps, prevBlk.Header.Bits, p)
+		if err != nil {
+			return err
+		}
+	}
+	if blk.Header.Bits != wantBits {
+		return fmt.Errorf("%w: got 0x%08x, want 0x%08x", ErrInvalidDifficulty, blk.Header.Bits, wantBits)
 	}
 	return nil
 }

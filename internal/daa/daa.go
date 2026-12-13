@@ -1,5 +1,5 @@
 // Package daa implements periodic Difficulty Adjustment Algorithm (DAA) candidates
-// using pure integer arithmetic for RosariaConnect.
+// using overflow-safe arbitrary-precision integer arithmetic for RosariaConnect.
 package daa
 
 import (
@@ -38,37 +38,45 @@ func IsAdjustmentHeight(height, window uint64) bool {
 	return window > 0 && height > 0 && height%window == 0
 }
 
-func validateInputs(timestamps []uint64, p Params) (uint64, error) {
+func validateInputs(timestamps []uint64, p Params) (*big.Int, error) {
 	if p.TargetBlockTime == 0 || p.Window < 2 || p.MaxAdjustmentFactor == 0 {
-		return 0, ErrInvalidParams
+		return nil, ErrInvalidParams
 	}
 	if uint64(len(timestamps)) != p.Window {
-		return 0, ErrInvalidWindow
+		return nil, ErrInvalidWindow
 	}
-	return (p.Window - 1) * p.TargetBlockTime, nil
+	// (Window - 1) * TargetBlockTime computed in big.Int to avoid uint64 overflow.
+	targetSpan := new(big.Int).Mul(
+		new(big.Int).SetUint64(p.Window-1),
+		new(big.Int).SetUint64(p.TargetBlockTime),
+	)
+	return targetSpan, nil
 }
 
-func scaleTarget(prevBits uint32, actualTimespan, targetTimespan uint64, p Params) (uint32, error) {
+func scaleTarget(prevBits uint32, actualSpan, targetSpan *big.Int, p Params) (uint32, error) {
 	prevTarget := pow.CompactToTarget(prevBits)
 	powLimit := pow.CompactToTarget(p.PowLimitBits)
 	if prevTarget.Sign() <= 0 || powLimit.Sign() <= 0 {
 		return 0, ErrInvalidParams
 	}
 
-	minSpan := targetTimespan / p.MaxAdjustmentFactor
-	if minSpan == 0 {
-		minSpan = 1
+	factor := new(big.Int).SetUint64(p.MaxAdjustmentFactor)
+	minSpan := new(big.Int).Div(targetSpan, factor)
+	if minSpan.Sign() <= 0 {
+		minSpan = big.NewInt(1)
 	}
-	maxSpan := targetTimespan * p.MaxAdjustmentFactor
-	if actualTimespan < minSpan {
-		actualTimespan = minSpan
+	maxSpan := new(big.Int).Mul(targetSpan, factor)
+
+	clamped := new(big.Int).Set(actualSpan)
+	if clamped.Cmp(minSpan) < 0 {
+		clamped.Set(minSpan)
 	}
-	if actualTimespan > maxSpan {
-		actualTimespan = maxSpan
+	if clamped.Cmp(maxSpan) > 0 {
+		clamped.Set(maxSpan)
 	}
 
-	next := new(big.Int).Mul(prevTarget, new(big.Int).SetUint64(actualTimespan))
-	next.Div(next, new(big.Int).SetUint64(targetTimespan))
+	next := new(big.Int).Mul(prevTarget, clamped)
+	next.Div(next, targetSpan)
 	if next.Sign() <= 0 {
 		next.SetInt64(1)
 	}
@@ -95,9 +103,9 @@ func AdjustBitcoinStyle(timestamps []uint64, prevBits uint32, p Params) (uint32,
 	if err != nil {
 		return 0, err
 	}
-	var actual uint64
+	actual := big.NewInt(0)
 	if timestamps[len(timestamps)-1] > timestamps[0] {
-		actual = timestamps[len(timestamps)-1] - timestamps[0]
+		actual.SetUint64(timestamps[len(timestamps)-1] - timestamps[0])
 	}
 	return scaleTarget(prevBits, actual, targetSpan, p)
 }
@@ -112,11 +120,14 @@ func AdjustTrimmedWindow(timestamps []uint64, prevBits uint32, p Params) (uint32
 	deltas := sortedDeltas(timestamps)
 	trim := len(deltas) / 5
 	kept := deltas[trim : len(deltas)-trim]
-	var sum uint64
+
+	sum := big.NewInt(0)
+	var tmp big.Int
 	for _, d := range kept {
-		sum += d
+		sum.Add(sum, tmp.SetUint64(d))
 	}
-	actual := (sum * uint64(len(deltas))) / uint64(len(kept))
+	actual := new(big.Int).Mul(sum, big.NewInt(int64(len(deltas))))
+	actual.Div(actual, big.NewInt(int64(len(kept))))
 	return scaleTarget(prevBits, actual, targetSpan, p)
 }
 
@@ -128,6 +139,6 @@ func AdjustMedianStep(timestamps []uint64, prevBits uint32, p Params) (uint32, e
 	}
 	deltas := sortedDeltas(timestamps)
 	median := deltas[len(deltas)/2]
-	actual := median * uint64(len(deltas))
+	actual := new(big.Int).Mul(new(big.Int).SetUint64(median), big.NewInt(int64(len(deltas))))
 	return scaleTarget(prevBits, actual, targetSpan, p)
 }

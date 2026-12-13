@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/daa"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 )
 
@@ -29,7 +31,7 @@ func makeTestBlock(netID uint32, height uint64, prev types.Hash, txs []types.Tx)
 	for i := range txs {
 		txids[i] = txs[i].TxID()
 	}
-	return types.Block{
+	b := types.Block{
 		Header: types.BlockHeader{
 			Version:      types.CurrentSchemaVersion,
 			NetworkID:    netID,
@@ -37,10 +39,12 @@ func makeTestBlock(netID uint32, height uint64, prev types.Hash, txs []types.Tx)
 			PreviousHash: prev,
 			MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
 			Timestamp:    1765650000 + height*60,
-			Bits:         0x207fffff,
+			Bits:         pow.RegtestBits,
 		},
 		Transactions: txs,
 	}
+	pow.Solve(&b.Header)
+	return b
 }
 
 func TestPersistenceAndReopen(t *testing.T) {
@@ -330,5 +334,80 @@ func TestChainworkAndReorg(t *testing.T) {
 	defer s2.Close()
 	if s2.TipWork().Cmp(wantWork) != 0 || s2.StateHash() != wantState {
 		t.Fatalf("reorged state mismatch after reopen")
+	}
+}
+
+func TestStoreEnforcesPoWAndDAA(t *testing.T) {
+	_, pub, _ := crypto.GenerateKey()
+	p := daa.Params{
+		TargetBlockTime:     60,
+		Window:              5,
+		MaxAdjustmentFactor: 4,
+		PowLimitBits:        pow.RegtestBits,
+	}
+
+	cb0 := makeCoinbaseTx(types.NetworkRegtest, 0, pub, ledger.RegtestBlockReward)
+	genesis := makeTestBlock(types.NetworkRegtest, 0, types.Hash{}, []types.Tx{cb0})
+
+	st, err := OpenWithOptions(filepath.Join(t.TempDir(), "daa.db"), types.NetworkRegtest, genesis, ledger.RegtestBlockReward, Options{
+		PoWFunc:   pow.HashSHA256d,
+		DAAParams: &p,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer st.Close()
+
+	// Invalid PoW (impossible target) must be rejected by Store.ApplyBlock.
+	badPoW := makeTestBlock(types.NetworkRegtest, 1, genesis.Header.Hash(), []types.Tx{
+		makeCoinbaseTx(types.NetworkRegtest, 1, pub, ledger.RegtestBlockReward),
+	})
+	badPoW.Header.Bits = 0x01000001
+	if err := st.ApplyBlock(&badPoW, ledger.RegtestBlockReward); !errors.Is(err, pow.ErrInvalidPoW) {
+		t.Fatalf("expected ErrInvalidPoW, got %v", err)
+	}
+
+	// Build 4 fast blocks (15s each) up to height 4.
+	prevHash := genesis.Header.Hash()
+	prevTS := genesis.Header.Timestamp
+	for h := uint64(1); h < p.Window; h++ {
+		cb := makeCoinbaseTx(types.NetworkRegtest, h, pub, ledger.RegtestBlockReward)
+		b := types.Block{
+			Header: types.BlockHeader{
+				Version:      types.CurrentSchemaVersion,
+				NetworkID:    types.NetworkRegtest,
+				Height:       h,
+				PreviousHash: prevHash,
+				MerkleRoot:   types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, []types.Hash{cb.TxID()}),
+				Timestamp:    prevTS + 15,
+				Bits:         pow.RegtestBits,
+			},
+			Transactions: []types.Tx{cb},
+		}
+		pow.Solve(&b.Header)
+		if err := st.ApplyBlock(&b, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("ApplyBlock h=%d: %v", h, err)
+		}
+		prevHash = b.Header.Hash()
+		prevTS = b.Header.Timestamp
+	}
+
+	// At height 5 (window boundary), keeping old bits must fail with ErrInvalidDifficulty.
+	cb5 := makeCoinbaseTx(types.NetworkRegtest, 5, pub, ledger.RegtestBlockReward)
+	wrongBits := types.Block{
+		Header: types.BlockHeader{
+			Version:      types.CurrentSchemaVersion,
+			NetworkID:    types.NetworkRegtest,
+			Height:       5,
+			PreviousHash: prevHash,
+			MerkleRoot:   types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, []types.Hash{cb5.TxID()}),
+			Timestamp:    prevTS + 15,
+			Bits:         pow.RegtestBits,
+		},
+		Transactions: []types.Tx{cb5},
+	}
+	pow.Solve(&wrongBits.Header)
+	if err := st.ApplyBlock(&wrongBits, ledger.RegtestBlockReward); !errors.Is(err, ErrInvalidDifficulty) {
+		t.Fatalf("expected ErrInvalidDifficulty at window boundary, got %v", err)
 	}
 }
