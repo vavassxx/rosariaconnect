@@ -1,5 +1,5 @@
-// Package pow implements the regtest placeholder Proof-of-Work (sha256d)
-// and compact target helpers.
+// Package pow implements Proof-of-Work hash functions, compact target helpers,
+// and verification/solving primitives for RosariaConnect.
 package pow
 
 import (
@@ -7,14 +7,27 @@ import (
 	"errors"
 	"math/big"
 
+	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/scrypt"
 )
 
 // RegtestBits is an easy compact target (~50% pass rate per nonce) for regtest.
 const RegtestBits uint32 = 0x207fffff
 
+// Devnet Argon2id profile parameters (16 MiB, 1 pass, 1 lane).
+const (
+	Argon2idTime    uint32 = 1
+	Argon2idMemKiB  uint32 = 16 * 1024
+	Argon2idThreads uint8  = 1
+)
+
 // ErrInvalidPoW is returned when a block header does not satisfy its target.
 var ErrInvalidPoW = errors.New("pow: header hash exceeds target")
+
+// HashFunc computes a 32-byte PoW digest for a block header.
+type HashFunc func(h *types.BlockHeader) [32]byte
 
 // CompactToTarget converts a Bitcoin-style compact 32-bit target to a big.Int.
 func CompactToTarget(bits uint32) *big.Int {
@@ -32,20 +45,46 @@ func CompactToTarget(bits uint32) *big.Int {
 	return t
 }
 
-// HashSHA256d computes double-SHA256 over the canonical block header bytes.
+// HashSHA256d computes double-SHA256 over the canonical block header bytes (regtest placeholder).
 func HashSHA256d(h *types.BlockHeader) [32]byte {
 	raw := h.MarshalCanonical()
 	first := sha256.Sum256(raw)
 	return sha256.Sum256(first[:])
 }
 
-// Check verifies that the sha256d digest of h is <= target(h.Bits).
-func Check(h *types.BlockHeader) error {
+// HashArgon2idParams computes a domain-separated Argon2id PoW digest for h.
+func HashArgon2idParams(h *types.BlockHeader, timeCost, memKiB uint32, threads uint8) [32]byte {
+	salt := []byte(crypto.DomainTag(h.NetworkID, h.Version, "pow-argon2id"))
+	key := argon2.IDKey(h.MarshalCanonical(), salt, timeCost, memKiB, threads, 32)
+	var out [32]byte
+	copy(out[:], key)
+	return out
+}
+
+// HashArgon2id computes the default devnet Argon2id PoW digest (16 MiB, t=1, p=1).
+func HashArgon2id(h *types.BlockHeader) [32]byte {
+	return HashArgon2idParams(h, Argon2idTime, Argon2idMemKiB, Argon2idThreads)
+}
+
+// HashScryptParams computes a domain-separated scrypt PoW digest for h.
+func HashScryptParams(h *types.BlockHeader, n, r, p int) ([32]byte, error) {
+	salt := []byte(crypto.DomainTag(h.NetworkID, h.Version, "pow-scrypt"))
+	key, err := scrypt.Key(h.MarshalCanonical(), salt, n, r, p, 32)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	var out [32]byte
+	copy(out[:], key)
+	return out, nil
+}
+
+// CheckWith verifies that fn(h) <= target(h.Bits).
+func CheckWith(h *types.BlockHeader, fn HashFunc) error {
 	target := CompactToTarget(h.Bits)
 	if target.Sign() <= 0 {
 		return ErrInvalidPoW
 	}
-	digest := HashSHA256d(h)
+	digest := fn(h)
 	val := new(big.Int).SetBytes(digest[:])
 	if val.Cmp(target) > 0 {
 		return ErrInvalidPoW
@@ -53,16 +92,26 @@ func Check(h *types.BlockHeader) error {
 	return nil
 }
 
-// Solve increments h.Nonce until Check(h) succeeds.
-func Solve(h *types.BlockHeader) {
+// SolveWith increments h.Nonce until CheckWith(h, fn) succeeds.
+func SolveWith(h *types.BlockHeader, fn HashFunc) {
 	target := CompactToTarget(h.Bits)
 	var val big.Int
 	for {
-		digest := HashSHA256d(h)
+		digest := fn(h)
 		val.SetBytes(digest[:])
 		if val.Cmp(target) <= 0 {
 			return
 		}
 		h.Nonce++
 	}
+}
+
+// Check verifies h using the regtest sha256d PoW.
+func Check(h *types.BlockHeader) error {
+	return CheckWith(h, HashSHA256d)
+}
+
+// Solve increments h.Nonce until regtest sha256d Check(h) succeeds.
+func Solve(h *types.BlockHeader) {
+	SolveWith(h, HashSHA256d)
 }
