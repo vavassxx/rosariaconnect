@@ -1,13 +1,19 @@
 package mobile
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/vavassxx/rosariaconnect/internal/storage"
+	"github.com/vavassxx/rosariaconnect/internal/types"
+)
 
 func TestMobileFacadeRoundTrip(t *testing.T) {
 	seed, err := NewSeed()
 	if err != nil {
 		t.Fatalf("NewSeed: %v", err)
 	}
-	bk, err := CreateEncryptedWallet(seed, "android-pass", 3)
+	bk, err := CreateEncryptedWallet(seed, "android-pass", int64(types.NetworkTestnet))
 	if err != nil {
 		t.Fatalf("CreateEncryptedWallet: %v", err)
 	}
@@ -21,5 +27,18 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	sum, err := SummaryJSON(bk, "android-pass")
 	if err != nil || len(sum) == 0 {
 		t.Fatalf("SummaryJSON: %v", err)
+	}
+
+	// Verify devnet chain DB sync via mobile facade.
+	dbPath := filepath.Join(t.TempDir(), "devnet.db")
+	st, err := storage.OpenNetwork(dbPath, types.NetworkTestnet)
+	if err != nil {
+		t.Fatalf("OpenNetwork devnet: %v", err)
+	}
+	_ = st.Close()
+
+	synced, err := SyncSummaryJSON(bk, "android-pass", dbPath)
+	if err != nil || len(synced) == 0 {
+		t.Fatalf("SyncSummaryJSON: %v", err)
 	}
 }

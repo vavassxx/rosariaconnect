@@ -4,8 +4,10 @@ package crypto
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4/schnorr"
@@ -75,6 +77,20 @@ func ValidatePubKey(pubBytes []byte) error {
 		return fmt.Errorf("crypto: invalid pubkey: %w", err)
 	}
 	return nil
+}
+
+// ParsePubKeyHex decodes and validates a 33-byte compressed secp256k1 public key from hex.
+func ParsePubKeyHex(s string) ([PubKeySize]byte, error) {
+	var pub [PubKeySize]byte
+	raw, err := hex.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		return pub, fmt.Errorf("crypto: invalid pubkey hex: %w", err)
+	}
+	if err := ValidatePubKey(raw); err != nil {
+		return pub, err
+	}
+	copy(pub[:], raw)
+	return pub, nil
 }
 
 // Verify checks a 64-byte Schnorr signature against a 33-byte compressed public key and 32-byte hash.

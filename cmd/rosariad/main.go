@@ -1,4 +1,4 @@
-// Command rosariad is the RosariaConnect regtest node and wallet CLI.
+// Command rosariad is the RosariaConnect node and regtest/devnet CLI.
 package main
 
 import (
@@ -26,57 +26,23 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/types"
 )
 
-// Fixed regtest genesis pubkey (secp256k1 generator point G, compressed).
-const regtestGenesisPubHex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-
-func genesisForNetwork(netID uint32) (types.Block, error) {
-	pub, err := parsePubKeyHex(regtestGenesisPubHex)
-	if err != nil {
-		return types.Block{}, err
+func networkConfig(devnet bool) (uint32, pow.HashFunc) {
+	if devnet {
+		return types.NetworkTestnet, pow.HashArgon2id
 	}
-	cb := types.Tx{
-		Version:   types.CurrentSchemaVersion,
-		NetworkID: netID,
-		Type:      types.TxTypeCoinbase,
-		Inputs:    []types.TxInput{{Signature: []byte("RosariaConnect Genesis")}},
-		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: pub[:]}},
-	}
-	txids := []types.Hash{cb.TxID()}
-	return types.Block{
-		Header: types.BlockHeader{
-			Version:    types.CurrentSchemaVersion,
-			NetworkID:  netID,
-			Height:     0,
-			MerkleRoot: types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
-			Timestamp:  1765650000,
-			Bits:       pow.RegtestBits,
-		},
-		Transactions: []types.Tx{cb},
-	}, nil
+	return types.NetworkRegtest, pow.HashSHA256d
 }
 
-func openRegtestStore(dbPath string) (*storage.Store, error) {
+func openStore(dbPath string, devnet bool) (*storage.Store, uint32, pow.HashFunc, error) {
 	if dbPath == "" {
-		return nil, errors.New("--db is required")
+		return nil, 0, nil, errors.New("--db is required")
 	}
-	gen, err := genesisForNetwork(types.NetworkRegtest)
+	netID, powFn := networkConfig(devnet)
+	st, err := storage.OpenNetwork(dbPath, netID)
 	if err != nil {
-		return nil, err
+		return nil, 0, nil, err
 	}
-	return storage.Open(dbPath, types.NetworkRegtest, gen, ledger.RegtestBlockReward)
-}
-
-func parsePubKeyHex(s string) ([crypto.PubKeySize]byte, error) {
-	var pub [crypto.PubKeySize]byte
-	raw, err := hex.DecodeString(strings.TrimSpace(s))
-	if err != nil {
-		return pub, fmt.Errorf("invalid pubkey hex: %w", err)
-	}
-	if err := crypto.ValidatePubKey(raw); err != nil {
-		return pub, err
-	}
-	copy(pub[:], raw)
-	return pub, nil
+	return st, netID, powFn, nil
 }
 
 func parsePrivKeyHex(s string) (*secp256k1.PrivateKey, [crypto.PubKeySize]byte, error) {
@@ -98,9 +64,26 @@ func printJSON(v any) error {
 	return enc.Encode(v)
 }
 
+func usage() string {
+	return `RosariaConnect Core CLI (rosariad)
+
+Usage:
+  rosariad <command> [flags]
+
+Commands:
+  keygen       Generate a secp256k1 keypair
+  status       Show chain tip, bits, UTXO count, and state hash (--db, --devnet)
+  balance      Show balance for a compressed pubkey (--db, --pub, --devnet)
+  mine         Mine a block with optional transactions (--db, --pub, --txs, --devnet)
+  apply-block  Validate and apply a canonical hex block (--db, --block, --devnet)
+  send         Build and sign a TRANSFER or BURN transaction (--db, --priv, --to, --amount, --fee, --burn, --devnet)
+  node         Run a libp2p node (--db, --listen, --bootstrap, --devnet)`
+}
+
 func run(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: rosariad <keygen|status|balance|mine|apply-block|send|node> [flags]")
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Println(usage())
+		return nil
 	}
 	switch args[0] {
 	case "keygen":
@@ -118,7 +101,7 @@ func run(args []string) error {
 	case "node":
 		return cmdNode(args[1:])
 	default:
-		return fmt.Errorf("unknown subcommand %q", args[0])
+		return fmt.Errorf("unknown subcommand %q\n\n%s", args[0], usage())
 	}
 }
 
@@ -136,20 +119,27 @@ func cmdKeygen() error {
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	dbPath := fs.String("db", "", "SQLite database path")
+	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	st, err := openRegtestStore(*dbPath)
+	st, netID, _, err := openStore(*dbPath, *devnet)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
 	h, hash := st.Tip()
+	nextBits, _, err := st.ExpectedNextBits()
+	if err != nil {
+		return err
+	}
 	state := st.StateHash()
 	return printJSON(map[string]any{
+		"network_id": netID,
 		"tip_height": h,
 		"tip_hash":   hex.EncodeToString(hash[:]),
+		"next_bits":  fmt.Sprintf("0x%08x", nextBits),
 		"utxo_count": st.UTXOCount(),
 		"state_hash": hex.EncodeToString(state[:]),
 	})
@@ -159,14 +149,15 @@ func cmdBalance(args []string) error {
 	fs := flag.NewFlagSet("balance", flag.ContinueOnError)
 	dbPath := fs.String("db", "", "SQLite database path")
 	pubHex := fs.String("pub", "", "33-byte compressed pubkey hex")
+	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	pub, err := parsePubKeyHex(*pubHex)
+	pub, err := crypto.ParsePubKeyHex(*pubHex)
 	if err != nil {
 		return err
 	}
-	st, err := openRegtestStore(*dbPath)
+	st, _, _, err := openStore(*dbPath, *devnet)
 	if err != nil {
 		return err
 	}
@@ -192,14 +183,15 @@ func cmdMine(args []string) error {
 	dbPath := fs.String("db", "", "SQLite database path")
 	pubHex := fs.String("pub", "", "miner 33-byte compressed pubkey hex")
 	txsHex := fs.String("txs", "", "comma-separated canonical tx hex strings")
+	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	minerPub, err := parsePubKeyHex(*pubHex)
+	minerPub, err := crypto.ParsePubKeyHex(*pubHex)
 	if err != nil {
 		return err
 	}
-	st, err := openRegtestStore(*dbPath)
+	st, netID, powFn, err := openStore(*dbPath, *devnet)
 	if err != nil {
 		return err
 	}
@@ -232,6 +224,14 @@ func cmdMine(args []string) error {
 
 	tipHeight, tipHash := st.Tip()
 	nextHeight := tipHeight + 1
+	nextBits, prevTS, err := st.ExpectedNextBits()
+	if err != nil {
+		return err
+	}
+	ts := uint64(time.Now().Unix())
+	if ts < prevTS {
+		ts = prevTS
+	}
 
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextHeight)
@@ -241,7 +241,7 @@ func cmdMine(args []string) error {
 	}
 	cb := types.Tx{
 		Version:   types.CurrentSchemaVersion,
-		NetworkID: types.NetworkRegtest,
+		NetworkID: netID,
 		Type:      types.TxTypeCoinbase,
 		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
 		Outputs:   []types.TxOutput{{Value: reward, RecipientPubKey: minerPub[:]}},
@@ -256,16 +256,16 @@ func cmdMine(args []string) error {
 	blk := types.Block{
 		Header: types.BlockHeader{
 			Version:      types.CurrentSchemaVersion,
-			NetworkID:    types.NetworkRegtest,
+			NetworkID:    netID,
 			Height:       nextHeight,
 			PreviousHash: tipHash,
-			MerkleRoot:   types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, txids),
-			Timestamp:    uint64(time.Now().Unix()),
-			Bits:         pow.RegtestBits,
+			MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
+			Timestamp:    ts,
+			Bits:         nextBits,
 		},
 		Transactions: allTxs,
 	}
-	pow.Solve(&blk.Header)
+	pow.SolveWith(&blk.Header, powFn)
 
 	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
 		return err
@@ -274,6 +274,7 @@ func cmdMine(args []string) error {
 	state := st.StateHash()
 	return printJSON(map[string]any{
 		"height":     blk.Header.Height,
+		"bits":       fmt.Sprintf("0x%08x", blk.Header.Bits),
 		"hash":       hex.EncodeToString(blkHash[:]),
 		"state_hash": hex.EncodeToString(state[:]),
 		"block_hex":  hex.EncodeToString(blk.MarshalCanonical()),
@@ -284,6 +285,7 @@ func cmdApplyBlock(args []string) error {
 	fs := flag.NewFlagSet("apply-block", flag.ContinueOnError)
 	dbPath := fs.String("db", "", "SQLite database path")
 	blkHex := fs.String("block", "", "canonical block hex")
+	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -295,11 +297,8 @@ func cmdApplyBlock(args []string) error {
 	if err := blk.UnmarshalCanonical(raw); err != nil {
 		return fmt.Errorf("unmarshal block: %w", err)
 	}
-	if err := pow.Check(&blk.Header); err != nil {
-		return err
-	}
 
-	st, err := openRegtestStore(*dbPath)
+	st, _, _, err := openStore(*dbPath, *devnet)
 	if err != nil {
 		return err
 	}
@@ -325,6 +324,7 @@ func cmdSend(args []string) error {
 	amount := fs.Uint64("amount", 0, "amount in base units")
 	fee := fs.Uint64("fee", 0, "fee in base units")
 	isBurn := fs.Bool("burn", false, "create a BURN transaction instead of TRANSFER")
+	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -347,14 +347,14 @@ func cmdSend(args []string) error {
 		txType = types.TxTypeBurn
 		outputs = append(outputs, types.TxOutput{Value: *amount, RecipientPubKey: nil})
 	} else {
-		toPub, err := parsePubKeyHex(*toHex)
+		toPub, err := crypto.ParsePubKeyHex(*toHex)
 		if err != nil {
 			return fmt.Errorf("--to: %w", err)
 		}
 		outputs = append(outputs, types.TxOutput{Value: *amount, RecipientPubKey: toPub[:]})
 	}
 
-	st, err := openRegtestStore(*dbPath)
+	st, netID, _, err := openStore(*dbPath, *devnet)
 	if err != nil {
 		return err
 	}
@@ -386,7 +386,7 @@ func cmdSend(args []string) error {
 
 	tx := types.Tx{
 		Version:   types.CurrentSchemaVersion,
-		NetworkID: types.NetworkRegtest,
+		NetworkID: netID,
 		Type:      txType,
 		Inputs:    inputs,
 		Outputs:   outputs,
@@ -421,27 +421,12 @@ func cmdNode(args []string) error {
 	dbPath := fs.String("db", "", "SQLite database path")
 	listen := fs.String("listen", "/ip4/0.0.0.0/tcp/19777", "libp2p listen multiaddr")
 	bootstrap := fs.String("bootstrap", "", "comma-separated bootstrap peer multiaddrs")
-	devnet := fs.Bool("devnet", false, "run with devnet (testnet network_id and Argon2id PoW)")
+	devnet := fs.Bool("devnet", false, "run with devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *dbPath == "" {
-		return errors.New("--db is required")
-	}
 
-	netID := types.NetworkRegtest
-	powFn := pow.HashSHA256d
-	if *devnet {
-		netID = types.NetworkTestnet
-		powFn = pow.HashArgon2id
-	}
-
-	gen, err := genesisForNetwork(netID)
-	if err != nil {
-		return err
-	}
-
-	st, err := storage.Open(*dbPath, netID, gen, ledger.RegtestBlockReward)
+	st, netID, powFn, err := openStore(*dbPath, *devnet)
 	if err != nil {
 		return err
 	}
@@ -473,8 +458,9 @@ func cmdNode(args []string) error {
 	defer node.Close()
 
 	if err := printJSON(map[string]any{
-		"addrs":   node.Addrs(),
-		"metrics": node.Metrics(),
+		"network_id": netID,
+		"addrs":      node.Addrs(),
+		"metrics":    node.Metrics(),
 	}); err != nil {
 		return err
 	}

@@ -270,32 +270,28 @@ func validateBlockStructure(blk *types.Block) error {
 	return nil
 }
 
-func (s *Store) validateDAA(blk *types.Block) error {
-	p := *s.daaParams
+func (s *Store) expectedBitsForChild(parentHash types.Hash, childHeight uint64) (uint32, uint64, error) {
 	var prevRaw []byte
-	if err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, blk.Header.PreviousHash[:]).Scan(&prevRaw); err != nil {
-		return err
+	if err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, parentHash[:]).Scan(&prevRaw); err != nil {
+		return 0, 0, err
 	}
 	var prevBlk types.Block
 	if err := prevBlk.UnmarshalCanonical(prevRaw); err != nil {
-		return err
+		return 0, 0, err
 	}
-	if blk.Header.Timestamp < prevBlk.Header.Timestamp {
-		return fmt.Errorf("%w: %d < %d", ErrInvalidTimestamp, blk.Header.Timestamp, prevBlk.Header.Timestamp)
-	}
-
 	wantBits := prevBlk.Header.Bits
-	if daa.IsAdjustmentHeight(blk.Header.Height, p.Window) {
+	if s.daaParams != nil && daa.IsAdjustmentHeight(childHeight, s.daaParams.Window) {
+		p := *s.daaParams
 		timestamps := make([]uint64, p.Window)
-		curHash := blk.Header.PreviousHash
+		curHash := parentHash
 		for i := int(p.Window) - 1; i >= 0; i-- {
 			var raw []byte
 			if err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, curHash[:]).Scan(&raw); err != nil {
-				return err
+				return 0, 0, err
 			}
 			var b types.Block
 			if err := b.UnmarshalCanonical(raw); err != nil {
-				return err
+				return 0, 0, err
 			}
 			timestamps[i] = b.Header.Timestamp
 			curHash = b.Header.PreviousHash
@@ -303,8 +299,26 @@ func (s *Store) validateDAA(blk *types.Block) error {
 		var err error
 		wantBits, err = daa.AdjustTrimmedWindow(timestamps, prevBlk.Header.Bits, p)
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
+	}
+	return wantBits, prevBlk.Header.Timestamp, nil
+}
+
+// ExpectedNextBits returns the consensus target bits and minimum timestamp for the next block on top of tip.
+func (s *Store) ExpectedNextBits() (uint32, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expectedBitsForChild(s.tipHash, s.tipHeight+1)
+}
+
+func (s *Store) validateDAA(blk *types.Block) error {
+	wantBits, prevTS, err := s.expectedBitsForChild(blk.Header.PreviousHash, blk.Header.Height)
+	if err != nil {
+		return err
+	}
+	if blk.Header.Timestamp < prevTS {
+		return fmt.Errorf("%w: %d < %d", ErrInvalidTimestamp, blk.Header.Timestamp, prevTS)
 	}
 	if blk.Header.Bits != wantBits {
 		return fmt.Errorf("%w: got 0x%08x, want 0x%08x", ErrInvalidDifficulty, blk.Header.Bits, wantBits)

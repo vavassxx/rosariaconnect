@@ -11,55 +11,22 @@ import (
 	"strings"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
-	"github.com/vavassxx/rosariaconnect/internal/ledger"
-	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 )
 
-const regtestGenesisPubHex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-
 func parseNet(name string) (uint32, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "regtest", "":
 		return types.NetworkRegtest, nil
-	case "testnet":
+	case "testnet", "devnet":
 		return types.NetworkTestnet, nil
 	case "mainnet":
 		return types.NetworkMainnet, nil
 	default:
 		return 0, fmt.Errorf("unknown network %q", name)
 	}
-}
-
-func openChainStore(dbPath string, netID uint32) (*storage.Store, error) {
-	if dbPath == "" {
-		return nil, errors.New("--db is required")
-	}
-	rawPub, err := hex.DecodeString(regtestGenesisPubHex)
-	if err != nil {
-		return nil, err
-	}
-	cb := types.Tx{
-		Version:   types.CurrentSchemaVersion,
-		NetworkID: netID,
-		Type:      types.TxTypeCoinbase,
-		Inputs:    []types.TxInput{{Signature: []byte("RosariaConnect Genesis")}},
-		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: rawPub}},
-	}
-	gen := types.Block{
-		Header: types.BlockHeader{
-			Version:    types.CurrentSchemaVersion,
-			NetworkID:  netID,
-			Height:     0,
-			MerkleRoot: types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, []types.Hash{cb.TxID()}),
-			Timestamp:  1765650000,
-			Bits:       pow.RegtestBits,
-		},
-		Transactions: []types.Tx{cb},
-	}
-	return storage.Open(dbPath, netID, gen, ledger.RegtestBlockReward)
 }
 
 func printJSON(v any) error {
@@ -79,9 +46,26 @@ func loadWallet(walletPath, pass string) (*wallet.Wallet, error) {
 	return wallet.RestoreBackup(data, pass)
 }
 
+func usage() string {
+	return `RosariaConnect Wallet CLI (rosaria-wallet)
+
+Usage:
+  rosaria-wallet <command> [flags]
+
+Commands:
+  init      Create a new encrypted wallet (--wallet, --pass, --net regtest|testnet|mainnet)
+  restore   Restore an encrypted wallet from seed (--wallet, --seed, --pass, --net)
+  address   Print primary address and network identity (--wallet, --pass)
+  balance   Sync with chain DB and print balance (--wallet, --pass, --db)
+  send      Build and sign a TRANSFER transaction (--wallet, --pass, --db, --to, --amount, --fee)
+  burn      Build and sign a BURN transaction (--wallet, --pass, --db, --amount, --fee, --memo)
+  status    Check confirmation status of a transaction (--wallet, --pass, --db, --txid)`
+}
+
 func run(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: rosaria-wallet <init|restore|address|balance|send> [flags]")
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Println(usage())
+		return nil
 	}
 	switch args[0] {
 	case "init":
@@ -94,8 +78,12 @@ func run(args []string) error {
 		return cmdBalance(args[1:])
 	case "send":
 		return cmdSend(args[1:])
+	case "burn":
+		return cmdBurn(args[1:])
+	case "status":
+		return cmdStatus(args[1:])
 	default:
-		return fmt.Errorf("unknown subcommand %q", args[0])
+		return fmt.Errorf("unknown subcommand %q\n\n%s", args[0], usage())
 	}
 }
 
@@ -103,7 +91,7 @@ func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	wPath := fs.String("wallet", "", "encrypted wallet file path")
 	pass := fs.String("pass", "", "passphrase for wallet encryption")
-	netName := fs.String("net", "regtest", "network (regtest|testnet|mainnet)")
+	netName := fs.String("net", "regtest", "network (regtest|testnet|devnet|mainnet)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -142,7 +130,7 @@ func cmdRestore(args []string) error {
 	wPath := fs.String("wallet", "", "encrypted wallet file path")
 	seed := fs.String("seed", "", "72-char hex seed with checksum")
 	pass := fs.String("pass", "", "new passphrase for wallet encryption")
-	netName := fs.String("net", "regtest", "network (regtest|testnet|mainnet)")
+	netName := fs.String("net", "regtest", "network (regtest|testnet|devnet|mainnet)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -189,6 +177,25 @@ func cmdAddress(args []string) error {
 	})
 }
 
+func syncWithDB(wPath, pass, dbPath string) (*wallet.Wallet, *storage.Store, error) {
+	if dbPath == "" {
+		return nil, nil, errors.New("--db is required")
+	}
+	w, err := loadWallet(wPath, pass)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := storage.OpenNetwork(dbPath, w.Summary().NetworkID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := w.Sync(st, nil); err != nil {
+		_ = st.Close()
+		return nil, nil, err
+	}
+	return w, st, nil
+}
+
 func cmdBalance(args []string) error {
 	fs := flag.NewFlagSet("balance", flag.ContinueOnError)
 	wPath := fs.String("wallet", "", "encrypted wallet file path")
@@ -197,19 +204,11 @@ func cmdBalance(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	w, err := loadWallet(*wPath, *pass)
-	if err != nil {
-		return err
-	}
-	st, err := openChainStore(*dbPath, w.Summary().NetworkID)
+	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-
-	if err := w.Sync(st, nil); err != nil {
-		return err
-	}
 	return printJSON(w.Summary())
 }
 
@@ -224,29 +223,16 @@ func cmdSend(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	toBytes, err := hex.DecodeString(strings.TrimSpace(*toHex))
+	toPub, err := crypto.ParsePubKeyHex(*toHex)
 	if err != nil {
 		return err
 	}
-	if err := crypto.ValidatePubKey(toBytes); err != nil {
-		return err
-	}
-	var toPub [crypto.PubKeySize]byte
-	copy(toPub[:], toBytes)
-
-	w, err := loadWallet(*wPath, *pass)
-	if err != nil {
-		return err
-	}
-	st, err := openChainStore(*dbPath, w.Summary().NetworkID)
+	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	if err := w.Sync(st, nil); err != nil {
-		return err
-	}
 	tx, err := w.CreateTransfer(toPub, *amount, *fee)
 	if err != nil {
 		return err
@@ -256,6 +242,63 @@ func cmdSend(args []string) error {
 		"txid":   hex.EncodeToString(txid[:]),
 		"tx_hex": hex.EncodeToString(tx.MarshalCanonical()),
 	})
+}
+
+func cmdBurn(args []string) error {
+	fs := flag.NewFlagSet("burn", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	dbPath := fs.String("db", "", "chain SQLite database path")
+	amount := fs.Uint64("amount", 0, "amount in base units to burn")
+	fee := fs.Uint64("fee", 0, "fee in base units")
+	memo := fs.String("memo", "", "optional burn memo (<= 256 bytes)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	tx, err := w.CreateBurn(*amount, *fee, *memo)
+	if err != nil {
+		return err
+	}
+	txid := tx.TxID()
+	return printJSON(map[string]any{
+		"txid":   hex.EncodeToString(txid[:]),
+		"tx_hex": hex.EncodeToString(tx.MarshalCanonical()),
+	})
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	dbPath := fs.String("db", "", "chain SQLite database path")
+	txidHex := fs.String("txid", "", "transaction ID hex")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rawID, err := hex.DecodeString(strings.TrimSpace(*txidHex))
+	if err != nil || len(rawID) != 32 {
+		return errors.New("--txid must be a 32-byte hex hash")
+	}
+	var id types.Hash
+	copy(id[:], rawID)
+
+	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	tracked, ok := w.GetTxStatus(id)
+	if !ok {
+		return errors.New("transaction not found in wallet history")
+	}
+	return printJSON(tracked)
 }
 
 func main() {

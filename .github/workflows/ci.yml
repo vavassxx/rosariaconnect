@@ -74,7 +74,7 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: android
           GOARCH: arm64
-        run: go build ./pkg/mobile ./cmd/rosariad ./cmd/rosaria-wallet
+        run: go build ./pkg/mobile ./cmd/rosaria-wallet
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -89,9 +89,17 @@ jobs:
           gomobile init
       - name: Build Android AAR
         run: |
-          mkdir -p dist
-          gomobile bind -v -target=android/arm64 -androidapi 26 -o dist/rosaria-mobile.aar ./pkg/mobile
+          mkdir -p dist clients/android/app/libs
+          gomobile bind -v -javapkg=com.rosariaconnect -target=android/arm64 -androidapi 26 -o clients/android/app/libs/rosaria-mobile.aar ./pkg/mobile
+          cp clients/android/app/libs/rosaria-mobile.aar dist/rosaria-mobile.aar
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build Android Debug APK
+        run: |
+          gradle -p clients/android assembleDebug --no-daemon
+          cp clients/android/app/build/outputs/apk/debug/app-debug.apk dist/rosaria-wallet-android-debug.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rosariaconnect-android-aar
-          path: dist/rosaria-mobile.aar
+          name: rosariaconnect-android
+          path: dist/

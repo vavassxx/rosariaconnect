@@ -459,6 +459,18 @@ func (w *Wallet) CreateTransfer(toPub [crypto.PubKeySize]byte, amount, fee uint6
 	if err := crypto.ValidatePubKey(toPub[:]); err != nil {
 		return types.Tx{}, err
 	}
+	return w.createTx(types.TxTypeTransfer, toPub[:], amount, fee, nil)
+}
+
+// CreateBurn builds, signs, and tracks an unconfirmed BURN transaction.
+func (w *Wallet) CreateBurn(amount, fee uint64, memo string) (types.Tx, error) {
+	if len(memo) > 256 {
+		return types.Tx{}, errors.New("wallet: burn memo exceeds 256 bytes")
+	}
+	return w.createTx(types.TxTypeBurn, nil, amount, fee, []byte(memo))
+}
+
+func (w *Wallet) createTx(txType types.TxType, recipient []byte, amount, fee uint64, payload []byte) (types.Tx, error) {
 	if amount == 0 {
 		return types.Tx{}, errors.New("wallet: amount must be > 0")
 	}
@@ -497,7 +509,7 @@ func (w *Wallet) CreateTransfer(toPub [crypto.PubKeySize]byte, amount, fee uint6
 	}
 
 	outputs := []types.TxOutput{
-		{Value: amount, RecipientPubKey: toPub[:]},
+		{Value: amount, RecipientPubKey: recipient},
 	}
 	if change := collected - needed; change > 0 {
 		changePub := w.pubOrder[0]
@@ -507,9 +519,10 @@ func (w *Wallet) CreateTransfer(toPub [crypto.PubKeySize]byte, amount, fee uint6
 	tx := types.Tx{
 		Version:   types.CurrentSchemaVersion,
 		NetworkID: w.networkID,
-		Type:      types.TxTypeTransfer,
+		Type:      txType,
 		Inputs:    inputs,
 		Outputs:   outputs,
+		Payload:   payload,
 	}
 	for i := range tx.Inputs {
 		sh, err := tx.SigHash(i)

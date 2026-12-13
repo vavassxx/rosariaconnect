@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 )
 
@@ -51,11 +52,57 @@ func SummaryJSON(backupJSON []byte, passphrase string) (string, error) {
 	return string(b), nil
 }
 
+// SyncSummaryJSON opens the local chain SQLite DB, syncs wallet state, and returns updated Summary JSON.
+func SyncSummaryJSON(backupJSON []byte, passphrase, chainDBPath string) (string, error) {
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
+	if err != nil {
+		return "", err
+	}
+	defer st.Close()
+	if err := w.Sync(st, nil); err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(w.Summary())
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CreateTransferHex syncs with chainDBPath and builds a signed canonical TRANSFER transaction hex.
+func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, fee int64, chainDBPath string) (string, error) {
+	if amount <= 0 || fee < 0 {
+		return "", errors.New("mobile: invalid amount or fee")
+	}
+	toPub, err := crypto.ParsePubKeyHex(toPubHex)
+	if err != nil {
+		return "", err
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
+	if err != nil {
+		return "", err
+	}
+	defer st.Close()
+	if err := w.Sync(st, nil); err != nil {
+		return "", err
+	}
+	tx, err := w.CreateTransfer(toPub, uint64(amount), uint64(fee))
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tx.MarshalCanonical()), nil
+}
+
 // ValidateAddress checks whether pubHex is a valid 33-byte compressed secp256k1 public key.
 func ValidateAddress(pubHex string) error {
-	raw, err := hex.DecodeString(pubHex)
-	if err != nil {
-		return err
-	}
-	return crypto.ValidatePubKey(raw)
+	_, err := crypto.ParsePubKeyHex(pubHex)
+	return err
 }
