@@ -29,7 +29,22 @@ var (
 	ErrInvalidCoinbase    = errors.New("ledger: invalid coinbase transaction")
 	ErrInvalidBlock       = errors.New("ledger: invalid block")
 	ErrInvalidAmount      = errors.New("ledger: invalid or overflowing amount")
+	ErrInvalidService     = errors.New("ledger: invalid service announcement or update")
 )
+
+// ServiceRecord holds the on-chain state of a registered service.
+type ServiceRecord struct {
+	ServiceID     types.Hash
+	OwnerPubKey   [crypto.PubKeySize]byte
+	Name          string
+	Version       string
+	RepoURL       string
+	ReleaseHash   []byte
+	Summary       string
+	Status        uint32
+	CreatedHeight uint64
+	UpdatedHeight uint64
+}
 
 // UTXOEntry represents an unspent transaction output.
 type UTXOEntry struct {
@@ -39,15 +54,17 @@ type UTXOEntry struct {
 	IsCoinbase bool
 }
 
-// UTXOSet holds the active unspent transaction outputs in memory.
+// UTXOSet holds the active unspent transaction outputs and service registry in memory.
 type UTXOSet struct {
-	entries map[types.OutPoint]UTXOEntry
+	entries  map[types.OutPoint]UTXOEntry
+	services map[types.Hash]ServiceRecord
 }
 
 // NewUTXOSet creates an empty UTXOSet.
 func NewUTXOSet() *UTXOSet {
 	return &UTXOSet{
-		entries: make(map[types.OutPoint]UTXOEntry),
+		entries:  make(map[types.OutPoint]UTXOEntry),
+		services: make(map[types.Hash]ServiceRecord),
 	}
 }
 
@@ -70,6 +87,22 @@ func (u *UTXOSet) Insert(op types.OutPoint, entry UTXOEntry) {
 // Remove deletes an entry from the UTXO set (used during block rollback on reorg).
 func (u *UTXOSet) Remove(op types.OutPoint) {
 	delete(u.entries, op)
+}
+
+// GetService returns a ServiceRecord if registered.
+func (u *UTXOSet) GetService(id types.Hash) (ServiceRecord, bool) {
+	r, ok := u.services[id]
+	return r, ok
+}
+
+// InsertService sets a ServiceRecord in the state (used when restoring or rolling back).
+func (u *UTXOSet) InsertService(rec ServiceRecord) {
+	u.services[rec.ServiceID] = rec
+}
+
+// RemoveService deletes a ServiceRecord from the state (used during block rollback on reorg).
+func (u *UTXOSet) RemoveService(id types.Hash) {
+	delete(u.services, id)
 }
 
 // OwnedUTXO pairs an OutPoint with its UTXOEntry.
@@ -98,10 +131,14 @@ func (u *UTXOSet) ListForPubKey(pub [crypto.PubKeySize]byte) []OwnedUTXO {
 // Clone returns an independent copy of the UTXOSet.
 func (u *UTXOSet) Clone() *UTXOSet {
 	c := &UTXOSet{
-		entries: make(map[types.OutPoint]UTXOEntry, len(u.entries)),
+		entries:  make(map[types.OutPoint]UTXOEntry, len(u.entries)),
+		services: make(map[types.Hash]ServiceRecord, len(u.services)),
 	}
 	for k, v := range u.entries {
 		c.entries[k] = v
+	}
+	for k, v := range u.services {
+		c.services[k] = v
 	}
 	return c
 }
@@ -138,6 +175,23 @@ func (u *UTXOSet) StateHash(networkID, version uint32) types.Hash {
 			buf = append(buf, 0)
 		}
 	}
+
+	sids := make([]types.Hash, 0, len(u.services))
+	for id := range u.services {
+		sids = append(sids, id)
+	}
+	sort.Slice(sids, func(i, j int) bool { return bytes.Compare(sids[i][:], sids[j][:]) < 0 })
+	for _, id := range sids {
+		r := u.services[id]
+		buf = append(buf, r.ServiceID[:]...)
+		buf = append(buf, r.OwnerPubKey[:]...)
+		buf = append(buf, r.Name...)
+		buf = append(buf, r.Version...)
+		binary.LittleEndian.PutUint32(tmp4[:], r.Status)
+		buf = append(buf, tmp4[:]...)
+		binary.LittleEndian.PutUint64(tmp8[:], r.UpdatedHeight)
+		buf = append(buf, tmp8[:]...)
+	}
 	return crypto.TaggedHash(crypto.DomainTag(networkID, version, "utxostate"), buf)
 }
 
@@ -158,11 +212,20 @@ func (u *UTXOSet) ValidateTx(tx *types.Tx, expectedNetworkID uint32) (fee uint64
 	if tx.NetworkID != expectedNetworkID {
 		return 0, 0, fmt.Errorf("%w: got %d, want %d", ErrNetworkMismatch, tx.NetworkID, expectedNetworkID)
 	}
-	if tx.Type != types.TxTypeTransfer && tx.Type != types.TxTypeBurn {
+	if tx.Type != types.TxTypeTransfer && tx.Type != types.TxTypeBurn &&
+		tx.Type != types.TxTypeServiceAnnouncement && tx.Type != types.TxTypeServiceUpdate {
 		return 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedTxType, tx.Type)
 	}
-	if len(tx.Inputs) == 0 || len(tx.Outputs) == 0 {
-		return 0, 0, fmt.Errorf("%w: empty inputs or outputs", ErrInvalidAmount)
+	if len(tx.Inputs) == 0 {
+		return 0, 0, fmt.Errorf("%w: empty inputs", ErrInvalidAmount)
+	}
+	if (tx.Type == types.TxTypeTransfer || tx.Type == types.TxTypeBurn) && len(tx.Outputs) == 0 {
+		return 0, 0, fmt.Errorf("%w: empty outputs", ErrInvalidAmount)
+	}
+	if tx.Type == types.TxTypeServiceAnnouncement || tx.Type == types.TxTypeServiceUpdate {
+		if err := u.validateServicePayload(tx); err != nil {
+			return 0, 0, err
+		}
 	}
 
 	seen := make(map[types.OutPoint]struct{}, len(tx.Inputs))
@@ -234,6 +297,67 @@ func (u *UTXOSet) ValidateTx(tx *types.Tx, expectedNetworkID uint32) (fee uint64
 	return totalIn - totalOut, burned, nil
 }
 
+func (u *UTXOSet) validateServicePayload(tx *types.Tx) error {
+	switch tx.Type {
+	case types.TxTypeServiceAnnouncement:
+		var a types.ServiceAnnouncement
+		if err := a.UnmarshalCanonical(tx.Payload); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidService, err)
+		}
+		if a.ServiceID == (types.Hash{}) {
+			return fmt.Errorf("%w: zero service_id", ErrInvalidService)
+		}
+		if _, exists := u.services[a.ServiceID]; exists {
+			return fmt.Errorf("%w: service_id already registered", ErrInvalidService)
+		}
+		if err := crypto.ValidatePubKey(a.OwnerPubKey); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidService, err)
+		}
+		if len(a.Name) == 0 || len(a.Name) > 64 || len(a.Version) == 0 || len(a.Version) > 32 ||
+			len(a.RepoURL) > 256 || len(a.Summary) > 256 || (len(a.ReleaseHash) != 0 && len(a.ReleaseHash) != 32) {
+			return fmt.Errorf("%w: field length constraint violated", ErrInvalidService)
+		}
+		if len(a.OwnerSignature) != crypto.SignatureSize {
+			return fmt.Errorf("%w: invalid owner signature length", ErrInvalidService)
+		}
+		var pk [crypto.PubKeySize]byte
+		copy(pk[:], a.OwnerPubKey)
+		var sig [crypto.SignatureSize]byte
+		copy(sig[:], a.OwnerSignature)
+		if err := crypto.Verify(pk, a.SigningHash(tx.NetworkID, tx.Version), sig); err != nil {
+			return fmt.Errorf("%w: owner signature verification failed: %v", ErrInvalidService, err)
+		}
+		return nil
+
+	case types.TxTypeServiceUpdate:
+		var upd types.ServiceUpdate
+		if err := upd.UnmarshalCanonical(tx.Payload); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidService, err)
+		}
+		rec, exists := u.services[upd.ServiceID]
+		if !exists {
+			return fmt.Errorf("%w: unknown service_id", ErrInvalidService)
+		}
+		if len(upd.Version) == 0 || len(upd.Version) > 32 || len(upd.RepoURL) > 256 ||
+			len(upd.Summary) > 256 || (len(upd.ReleaseHash) != 0 && len(upd.ReleaseHash) != 32) {
+			return fmt.Errorf("%w: field length constraint violated", ErrInvalidService)
+		}
+		if upd.Status != types.ServiceStatusActive && upd.Status != types.ServiceStatusDeprecated {
+			return fmt.Errorf("%w: invalid status %d", ErrInvalidService, upd.Status)
+		}
+		if len(upd.OwnerSignature) != crypto.SignatureSize {
+			return fmt.Errorf("%w: invalid owner signature length", ErrInvalidService)
+		}
+		var sig [crypto.SignatureSize]byte
+		copy(sig[:], upd.OwnerSignature)
+		if err := crypto.Verify(rec.OwnerPubKey, upd.SigningHash(tx.NetworkID, tx.Version), sig); err != nil {
+			return fmt.Errorf("%w: owner signature verification failed: %v", ErrInvalidService, err)
+		}
+		return nil
+	}
+	return nil
+}
+
 func (u *UTXOSet) applyTx(tx *types.Tx, height uint64, isCoinbase bool) {
 	txid := tx.TxID()
 	if !isCoinbase {
@@ -253,6 +377,39 @@ func (u *UTXOSet) applyTx(tx *types.Tx, height uint64, isCoinbase bool) {
 			PubKey:     pk,
 			Height:     height,
 			IsCoinbase: isCoinbase,
+		}
+	}
+	switch tx.Type {
+	case types.TxTypeServiceAnnouncement:
+		var a types.ServiceAnnouncement
+		if err := a.UnmarshalCanonical(tx.Payload); err == nil {
+			var pk [crypto.PubKeySize]byte
+			copy(pk[:], a.OwnerPubKey)
+			u.services[a.ServiceID] = ServiceRecord{
+				ServiceID:     a.ServiceID,
+				OwnerPubKey:   pk,
+				Name:          a.Name,
+				Version:       a.Version,
+				RepoURL:       a.RepoURL,
+				ReleaseHash:   append([]byte(nil), a.ReleaseHash...),
+				Summary:       a.Summary,
+				Status:        types.ServiceStatusActive,
+				CreatedHeight: height,
+				UpdatedHeight: height,
+			}
+		}
+	case types.TxTypeServiceUpdate:
+		var upd types.ServiceUpdate
+		if err := upd.UnmarshalCanonical(tx.Payload); err == nil {
+			if rec, ok := u.services[upd.ServiceID]; ok {
+				rec.Version = upd.Version
+				rec.RepoURL = upd.RepoURL
+				rec.ReleaseHash = append([]byte(nil), upd.ReleaseHash...)
+				rec.Summary = upd.Summary
+				rec.Status = upd.Status
+				rec.UpdatedHeight = height
+				u.services[upd.ServiceID] = rec
+			}
 		}
 	}
 }
@@ -350,5 +507,6 @@ func (u *UTXOSet) ApplyBlock(blk *types.Block, expectedNetworkID uint32, blockRe
 	staged.applyTx(cb, blk.Header.Height, true)
 
 	u.entries = staged.entries
+	u.services = staged.services
 	return nil
 }

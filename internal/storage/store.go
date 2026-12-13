@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -18,7 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentDBSchemaVersion = 2
+const currentDBSchemaVersion = 3
 
 var (
 	ErrUnsupportedSchema = errors.New("storage: unsupported database schema version")
@@ -124,6 +125,13 @@ func (s *Store) GetUTXO(op types.OutPoint) (ledger.UTXOEntry, bool) {
 	return s.utxo.Get(op)
 }
 
+// GetService returns an on-chain ServiceRecord if registered.
+func (s *Store) GetService(id types.Hash) (ledger.ServiceRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.utxo.GetService(id)
+}
+
 // ListUTXOsForPubKey returns all unspent outputs owned by pub, sorted deterministically.
 func (s *Store) ListUTXOsForPubKey(pub [crypto.PubKeySize]byte) []ledger.OwnedUTXO {
 	s.mu.Lock()
@@ -177,10 +185,14 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 	if blk.Header.PreviousHash == s.tipHash {
 		staged := s.utxo.Clone()
 		undoData := buildUndo(staged, blk)
+		svcUndoData, err := buildServiceUndo(staged, blk)
+		if err != nil {
+			return err
+		}
 		if err := staged.ApplyBlock(blk, s.networkID, blockReward); err != nil {
 			return err
 		}
-		if err := s.commitExtend(blk, blkHash, newWork, undoData); err != nil {
+		if err := s.commitExtend(blk, blkHash, newWork, undoData, svcUndoData, staged); err != nil {
 			return err
 		}
 		s.utxo = staged
@@ -220,7 +232,7 @@ func (s *Store) getIndexMeta(h types.Hash) (height uint64, work *big.Int, inMain
 	return binary.LittleEndian.Uint64(hBytes), new(big.Int).SetBytes(wBytes), mainFlag != 0, nil
 }
 
-func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.Int, undoData []byte) error {
+func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.Int, undoData, svcUndoData []byte, staged *ledger.UTXOSet) error {
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -233,7 +245,7 @@ func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.
 	); err != nil {
 		return err
 	}
-	if err := connectBlockTx(tx, blk, blkHash, newWork, undoData); err != nil {
+	if err := connectBlockTx(tx, blk, blkHash, newWork, undoData, svcUndoData, staged); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -321,10 +333,14 @@ func (s *Store) reorgTo(newTip *types.Block, newTipHash types.Hash, newTipWork *
 	for i := range toConnect {
 		item := &toConnect[i]
 		undoData := buildUndo(staged, &item.blk)
+		svcUndoData, err := buildServiceUndo(staged, &item.blk)
+		if err != nil {
+			return err
+		}
 		if err := staged.ApplyBlock(&item.blk, s.networkID, blockReward); err != nil {
 			return fmt.Errorf("reorg connect height %d: %w", item.blk.Header.Height, err)
 		}
-		if err := connectBlockTx(tx, &item.blk, item.hash, item.work, undoData); err != nil {
+		if err := connectBlockTx(tx, &item.blk, item.hash, item.work, undoData, svcUndoData, staged); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE block_index SET in_main = 1 WHERE hash = ?`, item.hash[:]); err != nil {
@@ -468,6 +484,33 @@ func migrate(db *sql.DB) error {
 		if err := backfillIndexFromBlocks(tx); err != nil {
 			return fmt.Errorf("storage: backfill v2: %w", err)
 		}
+		ver = 2
+	}
+
+	if ver == 2 {
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS services (
+				service_id BLOB PRIMARY KEY,
+				owner_pubkey BLOB NOT NULL,
+				name TEXT NOT NULL,
+				version TEXT NOT NULL,
+				repo_url TEXT NOT NULL,
+				release_hash BLOB NOT NULL,
+				summary TEXT NOT NULL,
+				status INTEGER NOT NULL,
+				created_height BLOB NOT NULL,
+				updated_height BLOB NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS service_undo (
+				hash BLOB PRIMARY KEY,
+				data BLOB NOT NULL
+			);`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("storage: migrate v3: %w", err)
+			}
+		}
 		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentDBSchemaVersion)); err != nil {
 			return err
 		}
@@ -593,7 +636,10 @@ func (s *Store) initOrLoad(genesis types.Block, genesisReward uint64) error {
 	copy(s.tipHash[:], tipHashBytes)
 	s.tipWork = new(big.Int).SetBytes(tipWorkBytes)
 
-	return s.loadUTXOs()
+	if err := s.loadUTXOs(); err != nil {
+		return err
+	}
+	return s.loadServices()
 }
 
 func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash, genWork *big.Int) error {
@@ -614,19 +660,22 @@ func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash, genWork
 	); err != nil {
 		return err
 	}
-	if err := connectBlockTx(tx, &genesis, genesisHash, genWork, encodeUndo(nil)); err != nil {
+	if err := connectBlockTx(tx, &genesis, genesisHash, genWork, encodeUndo(nil), []byte("[]"), nil); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *big.Int, undoData []byte) error {
+func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *big.Int, undoData, svcUndoData []byte, staged *ledger.UTXOSet) error {
 	hBytes := encodeUint64(blk.Header.Height)
 	raw := blk.MarshalCanonical()
 	if _, err := tx.Exec(`INSERT INTO blocks (height, hash, raw) VALUES (?, ?, ?)`, hBytes, blkHash[:], raw); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO undo (hash, data) VALUES (?, ?)`, blkHash[:], undoData); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO service_undo (hash, data) VALUES (?, ?)`, blkHash[:], svcUndoData); err != nil {
 		return err
 	}
 
@@ -659,6 +708,15 @@ func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *b
 				txid[:], vout, encodeUint64(out.Value), out.RecipientPubKey, hBytes, cbFlag,
 			); err != nil {
 				return err
+			}
+		}
+		if staged != nil && (t.Type == types.TxTypeServiceAnnouncement || t.Type == types.TxTypeServiceUpdate) {
+			if sid, ok := extractServiceID(t); ok {
+				if rec, found := staged.GetService(sid); found {
+					if err := upsertServiceTx(tx, &rec); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
@@ -719,7 +777,113 @@ func disconnectBlockTx(tx *sql.Tx, staged *ledger.UTXOSet, blk *types.Block, blk
 	if _, err := tx.Exec(`UPDATE block_index SET in_main = 0 WHERE hash = ?`, blkHash[:]); err != nil {
 		return err
 	}
+
+	// Restore or remove service records touched by this block.
+	var svcUndoBytes []byte
+	if err := tx.QueryRow(`SELECT data FROM service_undo WHERE hash = ?`, blkHash[:]).Scan(&svcUndoBytes); err == nil {
+		var items []serviceUndoItem
+		if err := json.Unmarshal(svcUndoBytes, &items); err != nil {
+			return err
+		}
+		for i := len(items) - 1; i >= 0; i-- {
+			it := items[i]
+			if !it.Existed {
+				staged.RemoveService(it.ServiceID)
+				if _, err := tx.Exec(`DELETE FROM services WHERE service_id = ?`, it.ServiceID[:]); err != nil {
+					return err
+				}
+			} else {
+				staged.InsertService(it.Record)
+				if err := upsertServiceTx(tx, &it.Record); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
+}
+
+type serviceUndoItem struct {
+	ServiceID types.Hash           `json:"service_id"`
+	Existed   bool                 `json:"existed"`
+	Record    ledger.ServiceRecord `json:"record"`
+}
+
+func extractServiceID(tx *types.Tx) (types.Hash, bool) {
+	switch tx.Type {
+	case types.TxTypeServiceAnnouncement:
+		var a types.ServiceAnnouncement
+		if err := a.UnmarshalCanonical(tx.Payload); err == nil {
+			return a.ServiceID, true
+		}
+	case types.TxTypeServiceUpdate:
+		var upd types.ServiceUpdate
+		if err := upd.UnmarshalCanonical(tx.Payload); err == nil {
+			return upd.ServiceID, true
+		}
+	}
+	return types.Hash{}, false
+}
+
+func buildServiceUndo(preBlock *ledger.UTXOSet, blk *types.Block) ([]byte, error) {
+	var items []serviceUndoItem
+	for i := 1; i < len(blk.Transactions); i++ {
+		tx := &blk.Transactions[i]
+		if tx.Type != types.TxTypeServiceAnnouncement && tx.Type != types.TxTypeServiceUpdate {
+			continue
+		}
+		sid, ok := extractServiceID(tx)
+		if !ok {
+			continue
+		}
+		rec, existed := preBlock.GetService(sid)
+		items = append(items, serviceUndoItem{
+			ServiceID: sid,
+			Existed:   existed,
+			Record:    rec,
+		})
+	}
+	return json.Marshal(items)
+}
+
+func upsertServiceTx(tx *sql.Tx, r *ledger.ServiceRecord) error {
+	relHash := r.ReleaseHash
+	if relHash == nil {
+		relHash = []byte{}
+	}
+	_, err := tx.Exec(
+		`INSERT OR REPLACE INTO services (service_id, owner_pubkey, name, version, repo_url, release_hash, summary, status, created_height, updated_height)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ServiceID[:], r.OwnerPubKey[:], r.Name, r.Version, r.RepoURL, relHash, r.Summary, r.Status,
+		encodeUint64(r.CreatedHeight), encodeUint64(r.UpdatedHeight),
+	)
+	return err
+}
+
+func (s *Store) loadServices() error {
+	rows, err := s.db.Query(`SELECT service_id, owner_pubkey, name, version, repo_url, release_hash, summary, status, created_height, updated_height FROM services`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var sidBytes, pkBytes, relHash, chBytes, uhBytes []byte
+		var rec ledger.ServiceRecord
+		if err := rows.Scan(&sidBytes, &pkBytes, &rec.Name, &rec.Version, &rec.RepoURL, &relHash, &rec.Summary, &rec.Status, &chBytes, &uhBytes); err != nil {
+			return err
+		}
+		if len(sidBytes) != 32 || len(pkBytes) != crypto.PubKeySize || len(chBytes) != 8 || len(uhBytes) != 8 {
+			return errors.New("storage: corrupt service row")
+		}
+		copy(rec.ServiceID[:], sidBytes)
+		copy(rec.OwnerPubKey[:], pkBytes)
+		rec.ReleaseHash = relHash
+		rec.CreatedHeight = binary.LittleEndian.Uint64(chBytes)
+		rec.UpdatedHeight = binary.LittleEndian.Uint64(uhBytes)
+		s.utxo.InsertService(rec)
+	}
+	return rows.Err()
 }
 
 func buildUndo(preBlock *ledger.UTXOSet, blk *types.Block) []byte {
