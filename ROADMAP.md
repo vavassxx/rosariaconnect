@@ -7,9 +7,10 @@
   - Критерий готовности: ветки `master` и `dev` запушены на `origin`, документация этапа 0 зафиксирована.
   - Заметки: выполнен 2026-12-13; правила Ponytail зафиксированы в `AGENTS.md`, так как плагин отсутствует в среде агента.
 
-- [ ] **S1 — Базовые типы, канонический кодек и криптография**
-  - Цель: инициализировать `go.mod` (`github.com/vavassxx/rosariaconnect`), описать `.proto`-схемы в `proto/`, реализовать `internal/codec` (канонический wire-профиль поверх `protowire` с проверкой `decode -> re-encode -> bytes.Equal`), `internal/crypto` (BIP-340 Schnorr на `secp256k1`, tagged SHA-256 с доменным разделением по `network_id` и версии схемы) и `internal/types` (`Tx`, `Input`, `Output`, `BlockHeader`, `Block`, `txid`, `merkle_root`).
+- [x] **S1 — Базовые типы, канонический кодек и криптография**
+  - Цель: инициализировать `go.mod` (`github.com/vavassxx/rosariaconnect`), описать `.proto`-схемы в `proto/`, реализовать `internal/codec` (канонический wire-профиль поверх `protowire` с проверкой `decode -> re-encode -> bytes.Equal`), `internal/crypto` (EC-Schnorr-DCRv0 на `secp256k1`, tagged SHA-256 с доменным разделением по `network_id` и версии схемы) и `internal/types` (`Tx`, `Input`, `Output`, `BlockHeader`, `Block`, `txid`, `merkle_root`).
   - Критерий готовности: юнит-тесты и тестовые векторы в `testdata/` проходят, `gofmt`/`go vet`/`go test` зелёные.
+  - Заметки: выполнен 2026-12-13; зафиксированы тестовые векторы в `testdata/s1_vectors.json`, схема в `proto/rosaria.proto`.
 
 - [ ] **S2 — UTXO и правила валидации**
   - Цель: реализовать in-memory UTXO-набор и валидацию транзакций (`TRANSFER`, `BURN`, coinbase), подсчёт комиссии (`inputs - outputs`), целочисленную арифметику `uint64` (12 знаков после запятой), regtest-заглушку награды за блок.

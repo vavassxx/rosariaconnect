@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package rosaria.v1;
+
+// Normative schema for RosariaConnect consensus objects.
+// No codegen is used; internal/codec implements the Canonical Protobuf Wire Profile
+// directly over google.golang.org/protobuf/encoding/protowire.
+
+enum TxType {
+  TX_TYPE_UNSPECIFIED = 0;
+  TX_TYPE_COINBASE = 1;
+  TX_TYPE_TRANSFER = 2;
+  TX_TYPE_BURN = 3;
+  TX_TYPE_SERVICE_ANNOUNCEMENT = 4;
+  TX_TYPE_SERVICE_UPDATE = 5;
+}
+
+message OutPoint {
+  bytes txid = 1; // 32 bytes
+  uint32 vout = 2;
+}
+
+message TxInput {
+  OutPoint prev_out = 1;
+  bytes pubkey = 2;    // 33 bytes compressed secp256k1 pubkey (empty for coinbase)
+  bytes signature = 3; // 64 bytes EC-Schnorr-DCRv0 signature (arbitrary coinbase data for coinbase)
+}
+
+message TxOutput {
+  uint64 value = 1;            // integer base units (12 decimal places)
+  bytes recipient_pubkey = 2;  // 33 bytes compressed secp256k1 pubkey (empty only for BURN outputs)
+}
+
+message Tx {
+  uint32 version = 1;
+  uint32 network_id = 2;
+  uint32 type = 3; // TxType
+  repeated TxInput inputs = 4;
+  repeated TxOutput outputs = 5;
+  bytes payload = 6;
+  uint64 lock_time = 7;
+}
+
+message BlockHeader {
+  uint32 version = 1;
+  uint32 network_id = 2;
+  uint64 height = 3;
+  bytes previous_hash = 4; // 32 bytes
+  bytes merkle_root = 5;   // 32 bytes
+  uint64 timestamp = 6;    // Unix seconds
+  uint32 bits = 7;         // compact PoW target
+  uint64 nonce = 8;
+  bytes pow_aux = 9;
+}
+
+message Block {
+  BlockHeader header = 1;
+  repeated Tx transactions = 2;
+}
