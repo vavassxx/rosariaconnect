@@ -84,9 +84,10 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
-      - name: Install Android NDK and gomobile
+        with:
+          packages: platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.0.12077973
+      - name: Install gomobile
         run: |
-          sdkmanager "platforms;android-34" "ndk;27.0.12077973"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.0.12077973" >> "$GITHUB_ENV"
           go install golang.org/x/mobile/cmd/gomobile@latest
           go get golang.org/x/mobile/bind
@@ -94,7 +95,7 @@ jobs:
       - name: Build Android AAR
         run: |
           mkdir -p dist clients/android/app/libs
-          gomobile bind -v -javapkg=com.rosariaconnect -target=android/arm64 -androidapi 26 -o clients/android/app/libs/rosaria-mobile.aar ./pkg/mobile
+          gomobile bind -v -ldflags="-checklinkname=0" -javapkg=com.rosariaconnect -target=android/arm64 -androidapi 26 -o clients/android/app/libs/rosaria-mobile.aar ./pkg/mobile
           cp clients/android/app/libs/rosaria-mobile.aar dist/rosaria-mobile.aar
       - uses: gradle/actions/setup-gradle@v4
         with:
