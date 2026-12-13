@@ -52,9 +52,10 @@
   - Критерий готовности: анонсы и обновления валидируются исключительно по данным блокчейна; индексатор можно перестроить или заменить без изменения Core.
   - Заметки: выполнен 2026-12-13; добавлены `ServiceAnnouncement`/`ServiceUpdate` в `proto/rosaria.proto` и `internal/types`, валидация Service Owner Key в `internal/ledger`, миграция SQLite v3 (`services`, `service_undo`) в `internal/storage` и независимый `internal/indexer`.
 
-- [ ] **S10 — Кошелёк, seed-восстановление, бэкапы и sniffing (Этап 4 спеки, ч. 2)**
+- [x] **S10 — Кошелёк, seed-восстановление, бэкапы и sniffing (Этап 4 спеки, ч. 2)**
   - Цель: реализовать seed-восстановление, зашифрованные резервные копии ключей, отслеживание статусов транзакций (`unconfirmed`, `confirmed: N`, `reorged`), опциональный sniffing (выключен по умолчанию) и кроссплатформенную подготовку ядра кошелька (Linux, Android, macOS).
   - Критерий готовности: полное восстановление кошелька из seed/бэкапа, корректная обработка реорганизованных транзакций, тесты без утечки приватных ключей.
+  - Заметки: выполнен 2026-12-13; реализован `internal/wallet` (256-бит seed с checksum, HMAC-SHA512 деривация, Argon2id + AES-256-GCM бэкап, статусы `unconfirmed`/`confirmed`/`reorged`, выключенный по умолчанию sniffing, `Summary` с сетью и тикером).
 
 - [ ] **S11 — Core API (Module Connector API) и Go/Rust SDK (Этап 5 спеки)**
   - Цель: зафиксировать единую логическую схему Core API (`GetNetworkInfo`, `GetBlock`, `GetBlockHeader`, `GetTransaction`, `SubmitTransaction`, `SubscribeBlocks`, `SubscribeServiceEvents`, `GetUTXO`, `EstimateFee`, `GetPeerInfo`), реализовать транспортные адаптеры (IPC / JSON-RPC + WebSocket, permissions, аутентификация удалённого доступа), выпустить Go SDK и Rust SDK с общими тест-векторами и пример внешнего сервиса.

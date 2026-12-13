@@ -1,0 +1,532 @@
+// Package wallet implements cross-platform RosariaConnect key derivation,
+// encrypted backups, UTXO/transaction tracking (unconfirmed/confirmed/reorged),
+// and opt-in local service sniffing (disabled by default).
+package wallet
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/bits"
+	"sync"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/mempool"
+	"github.com/vavassxx/rosariaconnect/internal/types"
+	"golang.org/x/crypto/argon2"
+)
+
+const (
+	backupAAD        = "RosariaConnect-Wallet-Backup-v1"
+	backupKDFTime    = 2
+	backupKDFMemKiB  = 16 * 1024
+	backupKDFThreads = 1
+)
+
+var (
+	ErrInvalidSeed       = errors.New("wallet: invalid seed or checksum")
+	ErrInvalidPassphrase = errors.New("wallet: empty passphrase or decryption failed")
+	ErrInsufficientFunds = errors.New("wallet: insufficient confirmed funds")
+)
+
+// TxStatus represents the confirmation state of a wallet transaction.
+type TxStatus string
+
+const (
+	TxStatusUnconfirmed TxStatus = "unconfirmed"
+	TxStatusConfirmed   TxStatus = "confirmed"
+	TxStatusReorged     TxStatus = "reorged"
+)
+
+// ChainSource is the minimal read-only chain interface needed by the wallet.
+type ChainSource interface {
+	Tip() (uint64, types.Hash)
+	GetBlockByHeight(height uint64) (types.Block, error)
+}
+
+// TrackedTx records the status and confirmation count of a transaction touching the wallet.
+type TrackedTx struct {
+	TxID          types.Hash `json:"txid"`
+	Status        TxStatus   `json:"status"`
+	Confirmations uint64     `json:"confirmations"`
+	BlockHeight   uint64     `json:"block_height,omitempty"`
+	BlockHash     types.Hash `json:"block_hash,omitempty"`
+}
+
+// EncryptedBackup holds an Argon2id + AES-256-GCM encrypted wallet seed.
+type EncryptedBackup struct {
+	Version    uint32 `json:"version"`
+	NetworkID  uint32 `json:"network_id"`
+	SaltHex    string `json:"salt_hex"`
+	NonceHex   string `json:"nonce_hex"`
+	CipherHex  string `json:"cipher_hex"`
+	KDFTime    uint32 `json:"kdf_time"`
+	KDFMemKiB  uint32 `json:"kdf_mem_kib"`
+	KDFThreads uint8  `json:"kdf_threads"`
+}
+
+// Summary describes wallet balance and network identity (always pairing ticker with network).
+type Summary struct {
+	NetworkName string `json:"network_name"`
+	Ticker      string `json:"ticker"`
+	NetworkID   uint32 `json:"network_id"`
+	Balance     uint64 `json:"balance"`
+	TipHeight   uint64 `json:"tip_height"`
+	Sniffing    bool   `json:"sniffing"`
+}
+
+// Wallet manages derived keys, UTXOs, transaction statuses, and optional local sniffing.
+type Wallet struct {
+	mu              sync.Mutex
+	seed            [32]byte
+	networkID       uint32
+	keys            map[[crypto.PubKeySize]byte]*secp256k1.PrivateKey
+	pubOrder        [][crypto.PubKeySize]byte
+	utxos           map[types.OutPoint]ledger.UTXOEntry
+	txs             map[types.Hash]*TrackedTx
+	scannedHeight   uint64
+	scannedHashes   map[uint64]types.Hash
+	sniffingEnabled bool
+	sniffedServices map[types.Hash]types.ServiceAnnouncement
+}
+
+// NewSeed generates a cryptographically random 32-byte seed and returns it with a
+// 4-byte SHA-256 checksum encoded as hex (72 hex chars).
+func NewSeed() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return EncodeSeed(raw), nil
+}
+
+// EncodeSeed encodes a 32-byte seed with a 4-byte SHA-256 checksum.
+func EncodeSeed(raw [32]byte) string {
+	sum := sha256.Sum256(raw[:])
+	var out [36]byte
+	copy(out[:32], raw[:])
+	copy(out[32:], sum[:4])
+	return hex.EncodeToString(out[:])
+}
+
+// DecodeSeed validates the 4-byte checksum and returns the raw 32-byte seed.
+func DecodeSeed(seedHex string) ([32]byte, error) {
+	var raw [32]byte
+	b, err := hex.DecodeString(seedHex)
+	if err != nil || len(b) != 36 {
+		return raw, ErrInvalidSeed
+	}
+	sum := sha256.Sum256(b[:32])
+	if !hmac.Equal(b[32:], sum[:4]) {
+		return raw, ErrInvalidSeed
+	}
+	copy(raw[:], b[:32])
+	return raw, nil
+}
+
+// New creates a Wallet from a validated seed string for networkID.
+// Sniffing is disabled by default per specification.
+func New(seedHex string, networkID uint32) (*Wallet, error) {
+	raw, err := DecodeSeed(seedHex)
+	if err != nil {
+		return nil, err
+	}
+	w := &Wallet{
+		seed:            raw,
+		networkID:       networkID,
+		keys:            make(map[[crypto.PubKeySize]byte]*secp256k1.PrivateKey),
+		utxos:           make(map[types.OutPoint]ledger.UTXOEntry),
+		txs:             make(map[types.Hash]*TrackedTx),
+		scannedHashes:   make(map[uint64]types.Hash),
+		sniffingEnabled: false,
+		sniffedServices: make(map[types.Hash]types.ServiceAnnouncement),
+	}
+	if _, err := w.DeriveAddress(0, 0); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// DeriveAddress deterministically derives and registers a keypair for (account, index).
+func (w *Wallet) DeriveAddress(account, index uint32) ([crypto.PubKeySize]byte, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for counter := uint32(0); counter < 1024; counter++ {
+		mac := hmac.New(sha512.New, []byte("RosariaConnect seed"))
+		var buf [16]byte
+		binary.LittleEndian.PutUint32(buf[0:4], w.networkID)
+		binary.LittleEndian.PutUint32(buf[4:8], account)
+		binary.LittleEndian.PutUint32(buf[8:12], index)
+		binary.LittleEndian.PutUint32(buf[12:16], counter)
+		mac.Write(w.seed[:])
+		mac.Write(buf[:])
+		digest := mac.Sum(nil)
+
+		priv := secp256k1.PrivKeyFromBytes(digest[:32])
+		if priv.Key.IsZero() {
+			continue
+		}
+		pub := crypto.PubKeyCompressed(priv)
+		if _, exists := w.keys[pub]; !exists {
+			w.keys[pub] = priv
+			w.pubOrder = append(w.pubOrder, pub)
+		}
+		return pub, nil
+	}
+	return [crypto.PubKeySize]byte{}, errors.New("wallet: failed to derive valid secp256k1 key")
+}
+
+// PrimaryAddress returns the first derived public key (account 0, index 0).
+func (w *Wallet) PrimaryAddress() [crypto.PubKeySize]byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pubOrder[0]
+}
+
+// SetSniffing enables or disables local service announcement sniffing (disabled by default).
+func (w *Wallet) SetSniffing(enabled bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sniffingEnabled = enabled
+	if !enabled {
+		clear(w.sniffedServices)
+	}
+}
+
+// SniffedServices returns locally observed service announcements when sniffing is enabled.
+func (w *Wallet) SniffedServices() []types.ServiceAnnouncement {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]types.ServiceAnnouncement, 0, len(w.sniffedServices))
+	for _, a := range w.sniffedServices {
+		out = append(out, a)
+	}
+	return out
+}
+
+// ExportBackup encrypts the wallet seed with passphrase using Argon2id + AES-256-GCM.
+func (w *Wallet) ExportBackup(passphrase string) ([]byte, error) {
+	if len(passphrase) == 0 {
+		return nil, ErrInvalidPassphrase
+	}
+	w.mu.Lock()
+	seedCopy := w.seed
+	netID := w.networkID
+	w.mu.Unlock()
+
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return nil, err
+	}
+	key := argon2.IDKey([]byte(passphrase), salt[:], backupKDFTime, backupKDFMemKiB, backupKDFThreads, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	ct := gcm.Seal(nil, nonce, seedCopy[:], []byte(backupAAD))
+
+	bk := EncryptedBackup{
+		Version:    1,
+		NetworkID:  netID,
+		SaltHex:    hex.EncodeToString(salt[:]),
+		NonceHex:   hex.EncodeToString(nonce),
+		CipherHex:  hex.EncodeToString(ct),
+		KDFTime:    backupKDFTime,
+		KDFMemKiB:  backupKDFMemKiB,
+		KDFThreads: backupKDFThreads,
+	}
+	return json.Marshal(bk)
+}
+
+// RestoreBackup decrypts an EncryptedBackup and reconstructs the Wallet.
+func RestoreBackup(backupJSON []byte, passphrase string) (*Wallet, error) {
+	if len(passphrase) == 0 {
+		return nil, ErrInvalidPassphrase
+	}
+	var bk EncryptedBackup
+	if err := json.Unmarshal(backupJSON, &bk); err != nil || bk.Version != 1 {
+		return nil, ErrInvalidPassphrase
+	}
+	salt, err1 := hex.DecodeString(bk.SaltHex)
+	nonce, err2 := hex.DecodeString(bk.NonceHex)
+	ct, err3 := hex.DecodeString(bk.CipherHex)
+	if err1 != nil || err2 != nil || err3 != nil || len(salt) < 8 {
+		return nil, ErrInvalidPassphrase
+	}
+	key := argon2.IDKey([]byte(passphrase), salt, bk.KDFTime, bk.KDFMemKiB, bk.KDFThreads, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(nonce) != gcm.NonceSize() {
+		return nil, ErrInvalidPassphrase
+	}
+	plain, err := gcm.Open(nil, nonce, ct, []byte(backupAAD))
+	if err != nil || len(plain) != 32 {
+		return nil, ErrInvalidPassphrase
+	}
+	var seed [32]byte
+	copy(seed[:], plain)
+	return New(EncodeSeed(seed), bk.NetworkID)
+}
+
+// Sync updates wallet UTXOs, transaction statuses (including reorg detection),
+// and optional service sniffing from src and mempool.
+func (w *Wallet) Sync(src ChainSource, pool *mempool.Pool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	tipH, _ := src.Tip()
+
+	// Detect reorg if any previously scanned block hash no longer matches active chain.
+	reorged := false
+	if len(w.scannedHashes) > 0 {
+		if tipH < w.scannedHeight {
+			reorged = true
+		} else {
+			for h, expectedHash := range w.scannedHashes {
+				blk, err := src.GetBlockByHeight(h)
+				if err != nil || blk.Header.Hash() != expectedHash {
+					reorged = true
+					break
+				}
+			}
+		}
+	}
+
+	if reorged {
+		// Mark previously confirmed transactions as reorged until re-confirmed on the new branch.
+		for _, t := range w.txs {
+			if t.Status == TxStatusConfirmed {
+				t.Status = TxStatusReorged
+				t.Confirmations = 0
+			}
+		}
+		clear(w.utxos)
+		clear(w.scannedHashes)
+		clear(w.sniffedServices)
+		w.scannedHeight = 0
+		if err := w.scanBlockLocked(src, 0); err != nil {
+			return err
+		}
+	}
+
+	startH := uint64(0)
+	if len(w.scannedHashes) > 0 {
+		startH = w.scannedHeight + 1
+	}
+	for h := startH; h <= tipH; h++ {
+		if err := w.scanBlockLocked(src, h); err != nil {
+			return err
+		}
+	}
+
+	// Update confirmation counts and mempool unconfirmed status.
+	for id, t := range w.txs {
+		if t.Status == TxStatusConfirmed && tipH >= t.BlockHeight {
+			t.Confirmations = tipH - t.BlockHeight + 1
+		}
+		if pool != nil && pool.Contains(id) && t.Status != TxStatusConfirmed {
+			t.Status = TxStatusUnconfirmed
+			t.Confirmations = 0
+		}
+	}
+	return nil
+}
+
+func (w *Wallet) scanBlockLocked(src ChainSource, height uint64) error {
+	blk, err := src.GetBlockByHeight(height)
+	if err != nil {
+		return err
+	}
+	blkHash := blk.Header.Hash()
+	for i := range blk.Transactions {
+		tx := &blk.Transactions[i]
+		txid := tx.TxID()
+		touchesWallet := false
+
+		if i > 0 {
+			for _, in := range tx.Inputs {
+				if _, ours := w.utxos[in.PrevOut]; ours {
+					delete(w.utxos, in.PrevOut)
+					touchesWallet = true
+				}
+			}
+		}
+		for vout, out := range tx.Outputs {
+			if len(out.RecipientPubKey) != crypto.PubKeySize {
+				continue
+			}
+			var pk [crypto.PubKeySize]byte
+			copy(pk[:], out.RecipientPubKey)
+			if _, ours := w.keys[pk]; ours {
+				w.utxos[types.OutPoint{TxID: txid, Vout: uint32(vout)}] = ledger.UTXOEntry{
+					Value:      out.Value,
+					PubKey:     pk,
+					Height:     height,
+					IsCoinbase: i == 0,
+				}
+				touchesWallet = true
+			}
+		}
+
+		if touchesWallet {
+			w.txs[txid] = &TrackedTx{
+				TxID:        txid,
+				Status:      TxStatusConfirmed,
+				BlockHeight: height,
+				BlockHash:   blkHash,
+			}
+		}
+
+		if w.sniffingEnabled && tx.Type == types.TxTypeServiceAnnouncement {
+			var a types.ServiceAnnouncement
+			if err := a.UnmarshalCanonical(tx.Payload); err == nil {
+				w.sniffedServices[a.ServiceID] = a
+			}
+		}
+	}
+	w.scannedHeight = height
+	w.scannedHashes[height] = blkHash
+	return nil
+}
+
+// GetTxStatus returns the tracked status for txid.
+func (w *Wallet) GetTxStatus(txid types.Hash) (TrackedTx, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t, ok := w.txs[txid]
+	if !ok {
+		return TrackedTx{}, false
+	}
+	return *t, true
+}
+
+// Summary returns the wallet balance paired with full network identity.
+func (w *Wallet) Summary() Summary {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var bal uint64
+	for _, u := range w.utxos {
+		sum, carry := bits.Add64(bal, u.Value, 0)
+		if carry == 0 {
+			bal = sum
+		}
+	}
+	netLabel := "regtest"
+	switch w.networkID {
+	case types.NetworkMainnet:
+		netLabel = "mainnet"
+	case types.NetworkTestnet:
+		netLabel = "testnet"
+	}
+	return Summary{
+		NetworkName: fmt.Sprintf("RosariaConnect (%s)", netLabel),
+		Ticker:      "RSRIA",
+		NetworkID:   w.networkID,
+		Balance:     bal,
+		TipHeight:   w.scannedHeight,
+		Sniffing:    w.sniffingEnabled,
+	}
+}
+
+// CreateTransfer builds, signs, and tracks an unconfirmed TRANSFER transaction
+// without exposing private keys to the caller.
+func (w *Wallet) CreateTransfer(toPub [crypto.PubKeySize]byte, amount, fee uint64) (types.Tx, error) {
+	if err := crypto.ValidatePubKey(toPub[:]); err != nil {
+		return types.Tx{}, err
+	}
+	if amount == 0 {
+		return types.Tx{}, errors.New("wallet: amount must be > 0")
+	}
+	needed, carry := bits.Add64(amount, fee, 0)
+	if carry != 0 {
+		return types.Tx{}, errors.New("wallet: amount + fee overflow")
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var inputs []types.TxInput
+	var privs []*secp256k1.PrivateKey
+	var collected uint64
+	for op, u := range w.utxos {
+		priv, ok := w.keys[u.PubKey]
+		if !ok {
+			continue
+		}
+		inputs = append(inputs, types.TxInput{
+			PrevOut: op,
+			PubKey:  u.PubKey[:],
+		})
+		privs = append(privs, priv)
+		sum, c := bits.Add64(collected, u.Value, 0)
+		if c != 0 {
+			return types.Tx{}, errors.New("wallet: balance overflow")
+		}
+		collected = sum
+		if collected >= needed {
+			break
+		}
+	}
+	if collected < needed {
+		return types.Tx{}, fmt.Errorf("%w: have %d, need %d", ErrInsufficientFunds, collected, needed)
+	}
+
+	outputs := []types.TxOutput{
+		{Value: amount, RecipientPubKey: toPub[:]},
+	}
+	if change := collected - needed; change > 0 {
+		changePub := w.pubOrder[0]
+		outputs = append(outputs, types.TxOutput{Value: change, RecipientPubKey: changePub[:]})
+	}
+
+	tx := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: w.networkID,
+		Type:      types.TxTypeTransfer,
+		Inputs:    inputs,
+		Outputs:   outputs,
+	}
+	for i := range tx.Inputs {
+		sh, err := tx.SigHash(i)
+		if err != nil {
+			return types.Tx{}, err
+		}
+		sig, err := crypto.Sign(privs[i], sh)
+		if err != nil {
+			return types.Tx{}, err
+		}
+		tx.Inputs[i].Signature = sig[:]
+	}
+
+	txid := tx.TxID()
+	w.txs[txid] = &TrackedTx{
+		TxID:   txid,
+		Status: TxStatusUnconfirmed,
+	}
+	return tx, nil
+}
