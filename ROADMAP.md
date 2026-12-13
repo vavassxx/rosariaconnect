@@ -77,9 +77,10 @@
   - Критерий готовности: сквозной тест отправки/получения зашифрованных сообщений и агрегированного расчёта через клиентские интерфейсы.
   - Заметки: выполнен 2026-12-14; добавлены `DeriveMessengerKey` в `internal/wallet`, E2EE-методы в `pkg/mobile`, команды `chat-relay`/`chat-send`/`chat-fetch`/`chat-settle` в `rosaria-wallet` и карточка E2EE-мессенджера в Android UI.
 
-- [ ] **S15 — `Light Client` (SPV / Merkle-proof)**
+- [x] **S15 — `Light Client` (SPV / Merkle-proof)**
   - Цель: реализовать режим `Light Client` (синхронизация одних заголовков с проверкой PoW/DAA, генерация и проверка Merkle-доказательств включения транзакций в P2P и Core API, лёгкий режим синхронизации для мобильных кошельков).
   - Критерий готовности: `Light Client` проверяет баланс/включение транзакций без загрузки полных тел блоков.
+  - Заметки: выполнен 2026-12-14; добавлены `BuildMerkleProof`/`VerifyMerkleProof` в `internal/types`, методы `GetHeaders`/`GetTxProof` в `internal/api` и `sdk/go`, и пакет `internal/light` со сквозным SPV-тестом.
 
 - [ ] **S16 — Стабилизация узлов, ресурсные лимиты и ARM64-бенчмарк (Этап 7 спеки)**
   - Цель: реализовать ограничение локального хранения старых блоков после проверки, лимиты потоков/памяти/батареи для `Miner / Worker`, провести реальный benchmark `Argon2id` на ARM64 и подтвердить memory profile PoW в [DECISIONS.md](DECISIONS.md).

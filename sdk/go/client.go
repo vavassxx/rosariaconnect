@@ -138,3 +138,27 @@ func (c *Client) SubmitTransaction(ctx context.Context, txHex string) (string, e
 	err := c.call(ctx, "SubmitTransaction", map[string]any{"tx_hex": txHex}, &out)
 	return out.TxID, err
 }
+
+// TxProofResponse represents a Merkle inclusion proof returned by GetTxProof.
+type TxProofResponse struct {
+	BlockHeight   uint64   `json:"block_height"`
+	BlockHash     string   `json:"block_hash"`
+	HeaderHex     string   `json:"header_hex"`
+	TxID          string   `json:"txid"`
+	Siblings      []string `json:"siblings"`
+	SiblingOnLeft []bool   `json:"sibling_on_left"`
+}
+
+func (c *Client) GetHeaders(ctx context.Context, fromHeight uint64, limit uint32) ([]string, error) {
+	var out struct {
+		Headers []string `json:"headers"`
+	}
+	err := c.call(ctx, "GetHeaders", map[string]any{"from_height": fromHeight, "limit": limit}, &out)
+	return out.Headers, err
+}
+
+func (c *Client) GetTxProof(ctx context.Context, txidHex string) (TxProofResponse, error) {
+	var out TxProofResponse
+	err := c.call(ctx, "GetTxProof", map[string]any{"txid": txidHex}, &out)
+	return out, err
+}

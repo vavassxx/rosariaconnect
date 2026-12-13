@@ -4,10 +4,14 @@ package types
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 )
+
+// ErrInvalidTxIndex is returned when building a Merkle proof for an out-of-range index.
+var ErrInvalidTxIndex = errors.New("types: transaction index out of range")
 
 const (
 	// CurrentSchemaVersion is the active consensus wire schema version.

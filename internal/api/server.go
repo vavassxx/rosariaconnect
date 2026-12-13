@@ -444,6 +444,84 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 		}
 		return s.node.Metrics(), nil
 
+	case "GetHeaders":
+		var p struct {
+			FromHeight uint64 `json:"from_height"`
+			Limit      uint32 `json:"limit"`
+		}
+		if len(params) > 0 {
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, &RPCError{Code: -32602, Message: err.Error()}
+			}
+		}
+		if p.Limit == 0 || p.Limit > 128 {
+			p.Limit = 128
+		}
+		tipH, _ := s.store.Tip()
+		var headers []string
+		for i := uint32(0); i < p.Limit; i++ {
+			h := p.FromHeight + uint64(i)
+			if h > tipH {
+				break
+			}
+			blk, err := s.store.GetBlockByHeight(h)
+			if err != nil {
+				break
+			}
+			headers = append(headers, hex.EncodeToString(blk.Header.MarshalCanonical()))
+		}
+		return map[string]any{"headers": headers}, nil
+
+	case "GetTxProof":
+		var p struct {
+			TxID string `json:"txid"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		rawID, err := hex.DecodeString(p.TxID)
+		if err != nil || len(rawID) != 32 {
+			return nil, &RPCError{Code: -32602, Message: "invalid 32-byte txid"}
+		}
+		var target types.Hash
+		copy(target[:], rawID)
+		tipH, _ := s.store.Tip()
+		for h := uint64(0); h <= tipH; h++ {
+			blk, err := s.store.GetBlockByHeight(h)
+			if err != nil {
+				continue
+			}
+			txids := make([]types.Hash, len(blk.Transactions))
+			foundIdx := -1
+			for i := range blk.Transactions {
+				txids[i] = blk.Transactions[i].TxID()
+				if txids[i] == target {
+					foundIdx = i
+				}
+			}
+			if foundIdx < 0 {
+				continue
+			}
+			proof, err := types.BuildMerkleProof(blk.Header.NetworkID, blk.Header.Version, txids, foundIdx)
+			if err != nil {
+				return nil, &RPCError{Code: -32000, Message: err.Error()}
+			}
+			sibs := make([]string, len(proof.Siblings))
+			for i, sHash := range proof.Siblings {
+				sibs[i] = hex.EncodeToString(sHash[:])
+			}
+			bh := blk.Header.Hash()
+			return map[string]any{
+				"block_height":    h,
+				"block_hash":      hex.EncodeToString(bh[:]),
+				"header_hex":      hex.EncodeToString(blk.Header.MarshalCanonical()),
+				"txid":            p.TxID,
+				"siblings":        sibs,
+				"sibling_on_left": proof.SiblingOnL,
+			}, nil
+		}
+		return nil, &RPCError{Code: -32004, Message: "transaction not found"}
+
 	default:
 		return nil, &RPCError{Code: -32601, Message: "method not found"}
 	}
