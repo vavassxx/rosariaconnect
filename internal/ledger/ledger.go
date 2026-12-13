@@ -62,6 +62,11 @@ func (u *UTXOSet) Len() int {
 	return len(u.entries)
 }
 
+// Insert adds or overwrites an entry in the UTXO set (used when restoring from storage).
+func (u *UTXOSet) Insert(op types.OutPoint, entry UTXOEntry) {
+	u.entries[op] = entry
+}
+
 // Clone returns an independent copy of the UTXOSet.
 func (u *UTXOSet) Clone() *UTXOSet {
 	c := &UTXOSet{
