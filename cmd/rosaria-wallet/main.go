@@ -2,15 +2,20 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
@@ -53,13 +58,17 @@ Usage:
   rosaria-wallet <command> [flags]
 
 Commands:
-  init      Create a new encrypted wallet (--wallet, --pass, --net regtest|testnet|mainnet)
-  restore   Restore an encrypted wallet from seed (--wallet, --seed, --pass, --net)
-  address   Print primary address and network identity (--wallet, --pass)
-  balance   Sync with chain DB and print balance (--wallet, --pass, --db)
-  send      Build and sign a TRANSFER transaction (--wallet, --pass, --db, --to, --amount, --fee)
-  burn      Build and sign a BURN transaction (--wallet, --pass, --db, --amount, --fee, --memo)
-  status    Check confirmation status of a transaction (--wallet, --pass, --db, --txid)`
+  init        Create a new encrypted wallet (--wallet, --pass, --net regtest|testnet|mainnet)
+  restore     Restore an encrypted wallet from seed (--wallet, --seed, --pass, --net)
+  address     Print primary address and network identity (--wallet, --pass)
+  balance     Sync with chain DB and print balance (--wallet, --pass, --db)
+  send        Build and sign a TRANSFER transaction (--wallet, --pass, --db, --to, --amount, --fee)
+  burn        Build and sign a BURN transaction (--wallet, --pass, --db, --amount, --fee, --memo)
+  status      Check confirmation status of a transaction (--wallet, --pass, --db, --txid)
+  chat-relay  Run an off-chain E2EE store-and-forward relay (--listen)
+  chat-send   Send an E2EE message via a relay (--wallet, --pass, --relay, --to, --text)
+  chat-fetch  Fetch and decrypt E2EE messages from a relay (--wallet, --pass, --relay)
+  chat-settle Aggregate delivery receipts into one L1 TRANSFER (--wallet, --pass, --db, --receipts, --fee)`
 }
 
 func run(args []string) error {
@@ -82,6 +91,14 @@ func run(args []string) error {
 		return cmdBurn(args[1:])
 	case "status":
 		return cmdStatus(args[1:])
+	case "chat-relay":
+		return cmdChatRelay(args[1:])
+	case "chat-send":
+		return cmdChatSend(args[1:])
+	case "chat-fetch":
+		return cmdChatFetch(args[1:])
+	case "chat-settle":
+		return cmdChatSettle(args[1:])
 	default:
 		return fmt.Errorf("unknown subcommand %q\n\n%s", args[0], usage())
 	}
@@ -171,9 +188,14 @@ func cmdAddress(args []string) error {
 		return err
 	}
 	pub := w.PrimaryAddress()
+	_, chatPub, err := w.DeriveMessengerKey()
+	if err != nil {
+		return err
+	}
 	return printJSON(map[string]any{
-		"address": hex.EncodeToString(pub[:]),
-		"summary": w.Summary(),
+		"address":     hex.EncodeToString(pub[:]),
+		"chat_pubkey": hex.EncodeToString(chatPub[:]),
+		"summary":     w.Summary(),
 	})
 }
 
@@ -299,6 +321,176 @@ func cmdStatus(args []string) error {
 		return errors.New("transaction not found in wallet history")
 	}
 	return printJSON(tracked)
+}
+
+func cmdChatRelay(args []string) error {
+	fs := flag.NewFlagSet("chat-relay", flag.ContinueOnError)
+	listen := fs.String("listen", "/ip4/0.0.0.0/tcp/19779", "libp2p relay listen multiaddr")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	relay, err := messenger.NewNode(ctx, messenger.Config{
+		ListenAddrs: []string{*listen},
+		EnableRelay: true,
+	})
+	if err != nil {
+		return err
+	}
+	defer relay.Close()
+
+	pub := relay.PubKey()
+	if err := printJSON(map[string]any{
+		"relay_pubkey": hex.EncodeToString(pub[:]),
+		"addrs":        relay.Addrs(),
+	}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func cmdChatSend(args []string) error {
+	fs := flag.NewFlagSet("chat-send", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	relayAddr := fs.String("relay", "", "relay multiaddr")
+	toHex := fs.String("to", "", "recipient chat pubkey hex")
+	text := fs.String("text", "", "plaintext message")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *relayAddr == "" || *text == "" {
+		return errors.New("--relay and --text are required")
+	}
+	recPub, err := crypto.ParsePubKeyHex(*toHex)
+	if err != nil {
+		return err
+	}
+	w, err := loadWallet(*wPath, *pass)
+	if err != nil {
+		return err
+	}
+	priv, _, err := w.DeriveMessengerKey()
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	node, err := messenger.NewNode(ctx, messenger.Config{Identity: priv})
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+
+	msgID, err := node.SendDirect(ctx, *relayAddr, recPub, messenger.MsgKindText, [32]byte{}, []byte(*text))
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]string{
+		"msg_id": hex.EncodeToString(msgID[:]),
+	})
+}
+
+func cmdChatFetch(args []string) error {
+	fs := flag.NewFlagSet("chat-fetch", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	relayAddr := fs.String("relay", "", "relay multiaddr")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *relayAddr == "" {
+		return errors.New("--relay is required")
+	}
+	w, err := loadWallet(*wPath, *pass)
+	if err != nil {
+		return err
+	}
+	priv, _, err := w.DeriveMessengerKey()
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	node, err := messenger.NewNode(ctx, messenger.Config{Identity: priv})
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+
+	if _, err := node.FetchFromRelay(ctx, *relayAddr); err != nil {
+		return err
+	}
+	inbox := node.Inbox()
+	type viewMsg struct {
+		MsgID     string `json:"msg_id"`
+		SenderPub string `json:"sender_pub"`
+		Text      string `json:"text"`
+	}
+	out := make([]viewMsg, len(inbox))
+	for i, m := range inbox {
+		out[i] = viewMsg{
+			MsgID:     hex.EncodeToString(m.MsgID[:]),
+			SenderPub: hex.EncodeToString(m.SenderPub[:]),
+			Text:      string(m.Body),
+		}
+	}
+	return printJSON(out)
+}
+
+func cmdChatSettle(args []string) error {
+	fs := flag.NewFlagSet("chat-settle", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	dbPath := fs.String("db", "", "chain SQLite database path")
+	receiptsPath := fs.String("receipts", "", "JSON file with DeliveryReceipt array")
+	fee := fs.Uint64("fee", 0, "fee in base units")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *receiptsPath == "" {
+		return errors.New("--receipts is required")
+	}
+	raw, err := os.ReadFile(*receiptsPath)
+	if err != nil {
+		return err
+	}
+	var receipts []messenger.DeliveryReceipt
+	if err := json.Unmarshal(raw, &receipts); err != nil {
+		return err
+	}
+	agg := messenger.NewReceiptAggregator()
+	for _, r := range receipts {
+		if err := agg.AddReceipt(r); err != nil {
+			return err
+		}
+	}
+
+	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	outputs, settledIDs, err := agg.BuildSettlementOutputs(w.PrimaryAddress())
+	if err != nil {
+		return err
+	}
+	tx, err := w.CreateMultiTransfer(outputs, *fee)
+	if err != nil {
+		return err
+	}
+	txid := tx.TxID()
+	return printJSON(map[string]any{
+		"txid":             hex.EncodeToString(txid[:]),
+		"settled_receipts": len(settledIDs),
+		"tx_hex":           hex.EncodeToString(tx.MarshalCanonical()),
+	})
 }
 
 func main() {

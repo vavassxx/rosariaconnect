@@ -72,9 +72,10 @@
   - Критерий готовности: проверяемый расчёт и оплата доставки на devnet без записи содержимого сообщений в L1.
   - Заметки: выполнен 2026-12-14; реализован `internal/messenger/billing.go` (`DeliveryVoucher`, `DeliveryReceipt`, `ReceiptAggregator`), `wallet.CreateMultiTransfer` и сквозной тест агрегированного расчёта в L1-блоке.
 
-- [ ] **S14 — Интеграция E2EE-мессенджера и биллинга в Linux и Android клиенты**
+- [x] **S14 — Интеграция E2EE-мессенджера и биллинга в Linux и Android клиенты**
   - Цель: подключить `internal/messenger` и биллинг квитанций S13 в `pkg/mobile`, Android-приложение (`clients/android/`) и CLI с выбором relay и управлением чатами.
   - Критерий готовности: сквозной тест отправки/получения зашифрованных сообщений и агрегированного расчёта через клиентские интерфейсы.
+  - Заметки: выполнен 2026-12-14; добавлены `DeriveMessengerKey` в `internal/wallet`, E2EE-методы в `pkg/mobile`, команды `chat-relay`/`chat-send`/`chat-fetch`/`chat-settle` в `rosaria-wallet` и карточка E2EE-мессенджера в Android UI.
 
 - [ ] **S15 — `Light Client` (SPV / Merkle-proof)**
   - Цель: реализовать режим `Light Client` (синхронизация одних заголовков с проверкой PoW/DAA, генерация и проверка Merkle-доказательств включения транзакций в P2P и Core API, лёгкий режим синхронизации для мобильных кошельков).

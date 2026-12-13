@@ -77,7 +77,7 @@ jobs:
         run: |
           mkdir -p dist
           go build -ldflags="-checklinkname=0" -o dist/rosariad-android-arm64 ./cmd/rosariad
-          go build -o dist/rosaria-wallet-android-arm64 ./cmd/rosaria-wallet
+          go build -ldflags="-checklinkname=0" -o dist/rosaria-wallet-android-arm64 ./cmd/rosaria-wallet
           go build ./pkg/mobile
       - uses: actions/setup-java@v4
         with:

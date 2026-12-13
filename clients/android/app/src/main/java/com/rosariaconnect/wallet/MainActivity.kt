@@ -47,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rpcTokenInput: TextInputEditText
     private lateinit var toInput: TextInputEditText
     private lateinit var amountInput: TextInputEditText
+    private lateinit var relayInput: TextInputEditText
+    private lateinit var chatToInput: TextInputEditText
+    private lateinit var chatMsgInput: TextInputEditText
 
     private var currentAddress: String = ""
 
@@ -177,6 +180,48 @@ class MainActivity : AppCompatActivity() {
             rpcTokenInput.parent as View,
             sendBtn,
             pingNodeBtn
+        )))
+
+        // Card 5: E2EE Messenger (Off-chain)
+        relayInput = makeInput("Relay multiaddr (/ip4/.../tcp/19779/p2p/...)")
+        chatToInput = makeInput("Recipient chat pubkey (hex)")
+        chatMsgInput = makeInput("Encrypted message text")
+
+        val chatPubBtn = makeButton("Show My Chat PubKey", "#334155", "#E2E8F0") {
+            val pass = passInput.text?.toString().orEmpty()
+            runAsync("Deriving messenger key...") {
+                val backup = walletFile.readBytes()
+                val chatPub = Mobile.messengerPubKey(backup, pass)
+                Triple(currentAddress, null, "My E2EE Chat PubKey:\n$chatPub")
+            }
+        }
+        val chatSendBtn = makeButton("Send E2EE Message", "#4F46E5", "#FFFFFF") {
+            val pass = passInput.text?.toString().orEmpty()
+            val relay = relayInput.text?.toString()?.trim().orEmpty()
+            val to = chatToInput.text?.toString()?.trim().orEmpty()
+            val text = chatMsgInput.text?.toString().orEmpty()
+            runAsync("Encrypting & sending via relay...") {
+                val backup = walletFile.readBytes()
+                val msgId = Mobile.sendEncryptedViaRelay(backup, pass, relay, to, text)
+                Triple(currentAddress, null, "E2EE message delivered to relay! msg_id:\n$msgId")
+            }
+        }
+        val chatFetchBtn = makeButton("Fetch E2EE Inbox", "#0D9488", "#FFFFFF") {
+            val pass = passInput.text?.toString().orEmpty()
+            val relay = relayInput.text?.toString()?.trim().orEmpty()
+            runAsync("Fetching & decrypting inbox...") {
+                val backup = walletFile.readBytes()
+                val inbox = Mobile.fetchMessagesFromRelay(backup, pass, relay)
+                Triple(currentAddress, null, "Decrypted Inbox:\n$inbox")
+            }
+        }
+        root.addView(makeCard(listOf(
+            relayInput.parent as View,
+            chatToInput.parent as View,
+            chatMsgInput.parent as View,
+            chatPubBtn,
+            chatSendBtn,
+            chatFetchBtn
         )))
 
         // Status & Log

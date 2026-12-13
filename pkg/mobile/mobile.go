@@ -12,6 +12,7 @@ import (
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -213,4 +214,95 @@ func RemoteNetworkInfoJSON(endpoint, token string) (string, error) {
 // RemoteSubmitTx submits a signed canonical transaction hex to a remote Core API node.
 func RemoteSubmitTx(endpoint, token, txHex string) (string, error) {
 	return rosaria.NewClient(endpoint, token).SubmitTransaction(context.Background(), txHex)
+}
+
+// MessengerPubKey returns the 33-byte compressed public key used by the off-chain E2EE messenger.
+func MessengerPubKey(backupJSON []byte, passphrase string) (string, error) {
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	_, pub, err := w.DeriveMessengerKey()
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(pub[:]), nil
+}
+
+// SendEncryptedViaRelay encrypts text and sends it off-chain to recipientPubHex via relayMaddr.
+func SendEncryptedViaRelay(backupJSON []byte, passphrase, relayMaddr, recipientPubHex, text string) (string, error) {
+	if text == "" {
+		return "", errors.New("mobile: message text must not be empty")
+	}
+	recPub, err := crypto.ParsePubKeyHex(recipientPubHex)
+	if err != nil {
+		return "", err
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	priv, _, err := w.DeriveMessengerKey()
+	if err != nil {
+		return "", err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	node, err := messenger.NewNode(ctx, messenger.Config{Identity: priv})
+	if err != nil {
+		return "", err
+	}
+	defer node.Close()
+
+	msgID, err := node.SendDirect(ctx, relayMaddr, recPub, messenger.MsgKindText, [32]byte{}, []byte(text))
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(msgID[:]), nil
+}
+
+// FetchMessagesFromRelay retrieves and decrypts pending E2EE messages from relayMaddr as JSON.
+func FetchMessagesFromRelay(backupJSON []byte, passphrase, relayMaddr string) (string, error) {
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	priv, _, err := w.DeriveMessengerKey()
+	if err != nil {
+		return "", err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	node, err := messenger.NewNode(ctx, messenger.Config{Identity: priv})
+	if err != nil {
+		return "", err
+	}
+	defer node.Close()
+
+	if _, err := node.FetchFromRelay(ctx, relayMaddr); err != nil {
+		return "", err
+	}
+	inbox := node.Inbox()
+	type viewMsg struct {
+		MsgID      string `json:"msg_id"`
+		SenderPub  string `json:"sender_pub"`
+		Text       string `json:"text"`
+		ReceivedAt int64  `json:"received_at"`
+	}
+	out := make([]viewMsg, len(inbox))
+	for i, m := range inbox {
+		out[i] = viewMsg{
+			MsgID:      hex.EncodeToString(m.MsgID[:]),
+			SenderPub:  hex.EncodeToString(m.SenderPub[:]),
+			Text:       string(m.Body),
+			ReceivedAt: m.ReceivedAt.Unix(),
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }

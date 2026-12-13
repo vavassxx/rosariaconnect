@@ -1,9 +1,11 @@
 package mobile
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
+	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 )
@@ -49,5 +51,31 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	mined, err := MineNextBlock(regBK, "p", regDB)
 	if err != nil || len(mined) == 0 {
 		t.Fatalf("MineNextBlock: %v", err)
+	}
+
+	// Verify off-chain E2EE messaging through a store-and-forward relay.
+	relay, err := messenger.NewNode(t.Context(), messenger.Config{EnableRelay: true})
+	if err != nil {
+		t.Fatalf("NewNode relay: %v", err)
+	}
+	defer relay.Close()
+
+	bobSeed, _ := NewSeed()
+	bobBK, _ := CreateEncryptedWallet(bobSeed, "p2", int64(types.NetworkTestnet))
+	bobChatPub, err := MessengerPubKey(bobBK, "p2")
+	if err != nil {
+		t.Fatalf("MessengerPubKey bob: %v", err)
+	}
+
+	if _, err := SendEncryptedViaRelay(bk, "android-pass", relay.Addrs()[0], bobChatPub, "hello from mobile"); err != nil {
+		t.Fatalf("SendEncryptedViaRelay: %v", err)
+	}
+	inboxJSON, err := FetchMessagesFromRelay(bobBK, "p2", relay.Addrs()[0])
+	if err != nil {
+		t.Fatalf("FetchMessagesFromRelay: %v", err)
+	}
+	var msgs []map[string]any
+	if err := json.Unmarshal([]byte(inboxJSON), &msgs); err != nil || len(msgs) != 1 || msgs[0]["text"] != "hello from mobile" {
+		t.Fatalf("unexpected mobile inbox: %s (err=%v)", inboxJSON, err)
 	}
 }

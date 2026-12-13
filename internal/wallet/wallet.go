@@ -194,6 +194,18 @@ func (w *Wallet) PrimaryAddress() [crypto.PubKeySize]byte {
 	return w.pubOrder[0]
 }
 
+// DeriveMessengerKey deterministically derives a dedicated secp256k1 keypair (account 1, index 0)
+// for the off-chain E2EE messenger without exposing raw seed bytes.
+func (w *Wallet) DeriveMessengerKey() (*secp256k1.PrivateKey, [crypto.PubKeySize]byte, error) {
+	pub, err := w.DeriveAddress(1, 0)
+	if err != nil {
+		return nil, pub, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.keys[pub], pub, nil
+}
+
 // SetSniffing enables or disables local service announcement sniffing (disabled by default).
 func (w *Wallet) SetSniffing(enabled bool) {
 	w.mu.Lock()
