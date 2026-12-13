@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -10,12 +11,16 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/mempool"
+	"github.com/vavassxx/rosariaconnect/internal/p2p"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -96,7 +101,7 @@ func printJSON(v any) error {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: rosariad <keygen|status|balance|mine|apply-block|send> [flags]")
+		return errors.New("usage: rosariad <keygen|status|balance|mine|apply-block|send|node> [flags]")
 	}
 	switch args[0] {
 	case "keygen":
@@ -111,6 +116,8 @@ func run(args []string) error {
 		return cmdApplyBlock(args[1:])
 	case "send":
 		return cmdSend(args[1:])
+	case "node":
+		return cmdNode(args[1:])
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -408,6 +415,91 @@ func cmdSend(args []string) error {
 		"burned": gotBurned,
 		"tx_hex": hex.EncodeToString(tx.MarshalCanonical()),
 	})
+}
+
+func cmdNode(args []string) error {
+	fs := flag.NewFlagSet("node", flag.ContinueOnError)
+	dbPath := fs.String("db", "", "SQLite database path")
+	listen := fs.String("listen", "/ip4/0.0.0.0/tcp/19777", "libp2p listen multiaddr")
+	bootstrap := fs.String("bootstrap", "", "comma-separated bootstrap peer multiaddrs")
+	devnet := fs.Bool("devnet", false, "run with devnet (testnet network_id and Argon2id PoW)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *dbPath == "" {
+		return errors.New("--db is required")
+	}
+
+	netID := types.NetworkRegtest
+	powFn := pow.HashSHA256d
+	if *devnet {
+		netID = types.NetworkTestnet
+		powFn = pow.HashArgon2id
+	}
+
+	pub, err := parsePubKeyHex(regtestGenesisPubHex)
+	if err != nil {
+		return err
+	}
+	cb := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: netID,
+		Type:      types.TxTypeCoinbase,
+		Inputs:    []types.TxInput{{Signature: []byte("RosariaConnect Genesis")}},
+		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: pub[:]}},
+	}
+	gen := types.Block{
+		Header: types.BlockHeader{
+			Version:    types.CurrentSchemaVersion,
+			NetworkID:  netID,
+			Height:     0,
+			MerkleRoot: types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, []types.Hash{cb.TxID()}),
+			Timestamp:  1765650000,
+			Bits:       pow.RegtestBits,
+		},
+		Transactions: []types.Tx{cb},
+	}
+
+	st, err := storage.Open(*dbPath, netID, gen, ledger.RegtestBlockReward)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	var peers []string
+	if strings.TrimSpace(*bootstrap) != "" {
+		for _, a := range strings.Split(*bootstrap, ",") {
+			if s := strings.TrimSpace(a); s != "" {
+				peers = append(peers, s)
+			}
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool := mempool.New(mempool.DefaultConfig())
+	node, err := p2p.NewNode(ctx, p2p.Config{
+		NetworkID:   netID,
+		ListenAddrs: []string{*listen},
+		Bootstrap:   peers,
+		BlockReward: ledger.RegtestBlockReward,
+		PoWFunc:     powFn,
+	}, st, pool)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+
+	if err := printJSON(map[string]any{
+		"addrs":   node.Addrs(),
+		"metrics": node.Metrics(),
+	}); err != nil {
+		return err
+	}
+
+	<-ctx.Done()
+	return nil
 }
 
 func main() {

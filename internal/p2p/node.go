@@ -1,0 +1,568 @@
+// Package p2p implements the RosariaConnect libp2p chain network,
+// block/transaction propagation, chain synchronization, and peer spam protection.
+package p2p
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/multiformats/go-multiaddr"
+	"github.com/vavassxx/rosariaconnect/internal/mempool"
+	"github.com/vavassxx/rosariaconnect/internal/pow"
+	"github.com/vavassxx/rosariaconnect/internal/storage"
+	"github.com/vavassxx/rosariaconnect/internal/types"
+)
+
+const (
+	maxP2PMsgSize  = 8 * 1024 * 1024 // 8 MiB hard wire cap
+	banThreshold   = 100
+	banDuration    = 15 * time.Minute
+	syncBatchLimit = 64
+)
+
+const (
+	msgStatus    byte = 1
+	msgGetBlocks byte = 2
+	msgBlocks    byte = 3
+	msgNewBlock  byte = 4
+	msgNewTx     byte = 5
+)
+
+// Config configures a RosariaConnect P2P node.
+type Config struct {
+	NetworkID   uint32
+	ListenAddrs []string
+	Bootstrap   []string
+	MaxPeers    int
+	BlockReward uint64
+	PoWFunc     pow.HashFunc
+}
+
+// Metrics reports node network, chain, and storage counters.
+type Metrics struct {
+	PeerID         string `json:"peer_id"`
+	PeersCount     int    `json:"peers_count"`
+	TipHeight      uint64 `json:"tip_height"`
+	TipHash        string `json:"tip_hash"`
+	UTXOCount      int    `json:"utxo_count"`
+	MempoolSize    int    `json:"mempool_size"`
+	BlocksReceived uint64 `json:"blocks_received"`
+	TxsReceived    uint64 `json:"txs_received"`
+	BannedPeers    int    `json:"banned_peers"`
+}
+
+// Node wraps a libp2p host, chain store, mempool, and sync/gossip handlers.
+type Node struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	host   host.Host
+	proto  protocol.ID
+	cfg    Config
+	store  *storage.Store
+	pool   *mempool.Pool
+
+	mu         sync.Mutex
+	seenBlocks map[types.Hash]struct{}
+	seenTxs    map[types.Hash]struct{}
+	banScores  map[peer.ID]int
+	banned     map[peer.ID]time.Time
+
+	blocksReceived atomic.Uint64
+	txsReceived    atomic.Uint64
+}
+
+// NewNode creates and starts a libp2p Node bound to store and pool.
+func NewNode(parentCtx context.Context, cfg Config, store *storage.Store, pool *mempool.Pool) (*Node, error) {
+	if cfg.MaxPeers <= 0 {
+		cfg.MaxPeers = 32
+	}
+	if cfg.PoWFunc == nil {
+		cfg.PoWFunc = pow.HashSHA256d
+	}
+	if len(cfg.ListenAddrs) == 0 {
+		cfg.ListenAddrs = []string{"/ip4/127.0.0.1/tcp/0"}
+	}
+
+	h, err := libp2p.New(libp2p.ListenAddrStrings(cfg.ListenAddrs...))
+	if err != nil {
+		return nil, fmt.Errorf("p2p: libp2p.New: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	n := &Node{
+		ctx:        ctx,
+		cancel:     cancel,
+		host:       h,
+		proto:      protocol.ID(fmt.Sprintf("/rosaria/chain/%d/1.0.0", cfg.NetworkID)),
+		cfg:        cfg,
+		store:      store,
+		pool:       pool,
+		seenBlocks: make(map[types.Hash]struct{}),
+		seenTxs:    make(map[types.Hash]struct{}),
+		banScores:  make(map[peer.ID]int),
+		banned:     make(map[peer.ID]time.Time),
+	}
+
+	h.SetStreamHandler(n.proto, n.handleStream)
+	h.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(_ network.Network, conn network.Conn) {
+			pid := conn.RemotePeer()
+			if n.isBanned(pid) {
+				_ = conn.Close()
+				return
+			}
+			go n.syncWithPeer(pid)
+		},
+	})
+
+	for _, addrStr := range cfg.Bootstrap {
+		if err := n.ConnectAddr(ctx, addrStr); err != nil {
+			// Bootstrap peers may not be online yet; caller can retry or rely on inbound peers.
+			continue
+		}
+	}
+
+	return n, nil
+}
+
+// Close shuts down the libp2p host.
+func (n *Node) Close() error {
+	n.cancel()
+	return n.host.Close()
+}
+
+// Addrs returns the node's full multiaddrs including /p2p/<peerID>.
+func (n *Node) Addrs() []string {
+	addrs := n.host.Addrs()
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, fmt.Sprintf("%s/p2p/%s", a.String(), n.host.ID().String()))
+	}
+	return out
+}
+
+// ConnectAddr dials a peer multiaddr (with /p2p/<id>).
+func (n *Node) ConnectAddr(ctx context.Context, maddr string) error {
+	if len(n.host.Network().Peers()) >= n.cfg.MaxPeers {
+		return errors.New("p2p: max peers reached")
+	}
+	ma, err := multiaddr.NewMultiaddr(maddr)
+	if err != nil {
+		return err
+	}
+	info, err := peer.AddrInfoFromP2pAddr(ma)
+	if err != nil {
+		return err
+	}
+	if info.ID == n.host.ID() || n.isBanned(info.ID) {
+		return nil
+	}
+	return n.host.Connect(ctx, *info)
+}
+
+// Metrics returns a snapshot of node metrics.
+func (n *Node) Metrics() Metrics {
+	h, hash := n.store.Tip()
+	n.mu.Lock()
+	bannedCount := len(n.banned)
+	n.mu.Unlock()
+	return Metrics{
+		PeerID:         n.host.ID().String(),
+		PeersCount:     len(n.host.Network().Peers()),
+		TipHeight:      h,
+		TipHash:        fmt.Sprintf("%x", hash),
+		UTXOCount:      n.store.UTXOCount(),
+		MempoolSize:    n.pool.Len(),
+		BlocksReceived: n.blocksReceived.Load(),
+		TxsReceived:    n.txsReceived.Load(),
+		BannedPeers:    bannedCount,
+	}
+}
+
+// BroadcastBlock marks blk as seen and pushes it to all connected peers.
+func (n *Node) BroadcastBlock(blk *types.Block) {
+	bh := blk.Header.Hash()
+	n.mu.Lock()
+	n.seenBlocks[bh] = struct{}{}
+	n.mu.Unlock()
+	n.gossip(msgNewBlock, blk.MarshalCanonical(), "")
+}
+
+// BroadcastTx marks tx as seen and pushes it to all connected peers.
+func (n *Node) BroadcastTx(tx *types.Tx) {
+	txid := tx.TxID()
+	n.mu.Lock()
+	n.seenTxs[txid] = struct{}{}
+	n.mu.Unlock()
+	n.gossip(msgNewTx, tx.MarshalCanonical(), "")
+}
+
+func (n *Node) gossip(msgType byte, payload []byte, exclude peer.ID) {
+	for _, pid := range n.host.Network().Peers() {
+		if pid == exclude || n.isBanned(pid) {
+			continue
+		}
+		go func(p peer.ID) {
+			ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+			defer cancel()
+			s, err := n.host.NewStream(ctx, p, n.proto)
+			if err != nil {
+				return
+			}
+			defer s.Close()
+			_ = writeFrame(s, msgType, payload)
+		}(pid)
+	}
+}
+
+func (n *Node) handleStream(s network.Stream) {
+	defer s.Close()
+	pid := s.Conn().RemotePeer()
+	if n.isBanned(pid) {
+		_ = s.Reset()
+		return
+	}
+
+	msgType, payload, err := readFrame(s)
+	if err != nil {
+		n.penalize(pid, 20)
+		return
+	}
+
+	switch msgType {
+	case msgStatus:
+		_ = writeFrame(s, msgStatus, n.encodeStatus())
+		_, peerHash, peerWork, err := decodeStatus(payload)
+		if err != nil {
+			n.penalize(pid, 50)
+			return
+		}
+		_, localHash := n.store.Tip()
+		if peerWork.Cmp(n.store.TipWork()) > 0 || (peerWork.Cmp(n.store.TipWork()) == 0 && peerHash != localHash) {
+			go n.syncWithPeer(pid)
+		}
+
+	case msgGetBlocks:
+		if len(payload) != 12 {
+			n.penalize(pid, 50)
+			return
+		}
+		fromH := binary.LittleEndian.Uint64(payload[:8])
+		limit := binary.LittleEndian.Uint32(payload[8:12])
+		if limit > syncBatchLimit {
+			limit = syncBatchLimit
+		}
+		_ = writeFrame(s, msgBlocks, n.encodeBlocksBatch(fromH, limit))
+
+	case msgNewBlock:
+		n.handleIncomingBlock(pid, payload)
+
+	case msgNewTx:
+		n.handleIncomingTx(pid, payload)
+
+	default:
+		n.penalize(pid, 25)
+	}
+}
+
+func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
+	var blk types.Block
+	if err := blk.UnmarshalCanonical(payload); err != nil {
+		n.penalize(pid, 50)
+		return
+	}
+	bh := blk.Header.Hash()
+
+	n.mu.Lock()
+	if _, seen := n.seenBlocks[bh]; seen {
+		n.mu.Unlock()
+		return
+	}
+	n.seenBlocks[bh] = struct{}{}
+	n.mu.Unlock()
+
+	if err := pow.CheckWith(&blk.Header, n.cfg.PoWFunc); err != nil {
+		n.penalize(pid, 100)
+		return
+	}
+
+	err := n.store.ApplyBlock(&blk, n.cfg.BlockReward)
+	if errors.Is(err, storage.ErrDuplicateBlock) {
+		return
+	}
+	if errors.Is(err, storage.ErrInvalidChainLink) {
+		// Parent missing (or fork); trigger sync from peer.
+		go n.syncWithPeer(pid)
+		return
+	}
+	if err != nil {
+		n.penalize(pid, 50)
+		return
+	}
+
+	n.blocksReceived.Add(1)
+	n.pool.RemoveConfirmed(blk.Transactions)
+	n.pool.Revalidate(n.store)
+	n.gossip(msgNewBlock, payload, pid)
+}
+
+func (n *Node) handleIncomingTx(pid peer.ID, payload []byte) {
+	var tx types.Tx
+	if err := tx.UnmarshalCanonical(payload); err != nil {
+		n.penalize(pid, 50)
+		return
+	}
+	txid := tx.TxID()
+
+	n.mu.Lock()
+	if _, seen := n.seenTxs[txid]; seen {
+		n.mu.Unlock()
+		return
+	}
+	n.seenTxs[txid] = struct{}{}
+	n.mu.Unlock()
+
+	if err := n.pool.Add(&tx, n.store); err != nil {
+		return
+	}
+	n.txsReceived.Add(1)
+	n.gossip(msgNewTx, payload, pid)
+}
+
+func (n *Node) syncWithPeer(pid peer.ID) {
+	ctx, cancel := context.WithTimeout(n.ctx, 15*time.Second)
+	defer cancel()
+
+	s, err := n.host.NewStream(ctx, pid, n.proto)
+	if err != nil {
+		return
+	}
+	if err := writeFrame(s, msgStatus, n.encodeStatus()); err != nil {
+		_ = s.Close()
+		return
+	}
+	mType, payload, err := readFrame(s)
+	_ = s.Close()
+	if err != nil || mType != msgStatus {
+		return
+	}
+
+	peerHeight, _, peerWork, err := decodeStatus(payload)
+	if err != nil {
+		n.penalize(pid, 50)
+		return
+	}
+	if peerWork.Cmp(n.store.TipWork()) <= 0 {
+		return
+	}
+
+	// Start from height 1 if local chain might need a reorg to a fork, or localTip+1 if extending.
+	// Using a rewind of up to syncBatchLimit handles short forks cleanly; fallback to 1 if still unlinked.
+	localH, _ := n.store.Tip()
+	fromH := localH + 1
+	if peerHeight >= localH && localH > 0 {
+		if localH > 16 {
+			fromH = localH - 16
+		} else {
+			fromH = 1
+		}
+	}
+
+	for fromH <= peerHeight {
+		s2, err := n.host.NewStream(ctx, pid, n.proto)
+		if err != nil {
+			return
+		}
+		var req [12]byte
+		binary.LittleEndian.PutUint64(req[:8], fromH)
+		binary.LittleEndian.PutUint32(req[8:12], syncBatchLimit)
+		err = writeFrame(s2, msgGetBlocks, req[:])
+		if err != nil {
+			_ = s2.Close()
+			return
+		}
+		rt, bPayload, err := readFrame(s2)
+		_ = s2.Close()
+		if err != nil || rt != msgBlocks {
+			return
+		}
+		blocks, err := decodeBlocksBatch(bPayload)
+		if err != nil {
+			n.penalize(pid, 50)
+			return
+		}
+		if len(blocks) == 0 {
+			return
+		}
+		for i := range blocks {
+			if err := pow.CheckWith(&blocks[i].Header, n.cfg.PoWFunc); err != nil {
+				n.penalize(pid, 100)
+				return
+			}
+			err := n.store.ApplyBlock(&blocks[i], n.cfg.BlockReward)
+			if errors.Is(err, storage.ErrDuplicateBlock) {
+				continue
+			}
+			if errors.Is(err, storage.ErrInvalidChainLink) && fromH > 1 {
+				// Deeper fork than 16 blocks: rewind to 1.
+				fromH = 1
+				break
+			}
+			if err != nil {
+				n.penalize(pid, 50)
+				return
+			}
+			n.blocksReceived.Add(1)
+			n.pool.RemoveConfirmed(blocks[i].Transactions)
+			n.pool.Revalidate(n.store)
+		}
+		fromH += uint64(len(blocks))
+	}
+}
+
+func (n *Node) encodeStatus() []byte {
+	h, hash := n.store.Tip()
+	w := n.store.TipWork()
+	buf := make([]byte, 8+32+32)
+	binary.LittleEndian.PutUint64(buf[:8], h)
+	copy(buf[8:40], hash[:])
+	w.FillBytes(buf[40:72])
+	return buf
+}
+
+func decodeStatus(b []byte) (uint64, types.Hash, *big.Int, error) {
+	if len(b) != 72 {
+		return 0, types.Hash{}, nil, errors.New("p2p: invalid status length")
+	}
+	h := binary.LittleEndian.Uint64(b[:8])
+	var hash types.Hash
+	copy(hash[:], b[8:40])
+	w := new(big.Int).SetBytes(b[40:72])
+	return h, hash, w, nil
+}
+
+func (n *Node) encodeBlocksBatch(fromH uint64, limit uint32) []byte {
+	var items [][]byte
+	for i := uint32(0); i < limit; i++ {
+		blk, err := n.store.GetBlockByHeight(fromH + uint64(i))
+		if err != nil {
+			break
+		}
+		items = append(items, blk.MarshalCanonical())
+	}
+	totalLen := 4
+	for _, it := range items {
+		totalLen += 4 + len(it)
+	}
+	buf := make([]byte, 4, totalLen)
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(items)))
+	var lbuf [4]byte
+	for _, it := range items {
+		binary.LittleEndian.PutUint32(lbuf[:], uint32(len(it)))
+		buf = append(buf, lbuf[:]...)
+		buf = append(buf, it...)
+	}
+	return buf
+}
+
+func decodeBlocksBatch(b []byte) ([]types.Block, error) {
+	if len(b) < 4 {
+		return nil, errors.New("p2p: truncated blocks batch")
+	}
+	count := binary.LittleEndian.Uint32(b[:4])
+	off := 4
+	out := make([]types.Block, 0, count)
+	for i := uint32(0); i < count; i++ {
+		if off+4 > len(b) {
+			return nil, errors.New("p2p: truncated block length")
+		}
+		sz := int(binary.LittleEndian.Uint32(b[off : off+4]))
+		off += 4
+		if sz <= 0 || off+sz > len(b) {
+			return nil, errors.New("p2p: invalid block length")
+		}
+		var blk types.Block
+		if err := blk.UnmarshalCanonical(b[off : off+sz]); err != nil {
+			return nil, err
+		}
+		off += sz
+		out = append(out, blk)
+	}
+	if off != len(b) {
+		return nil, errors.New("p2p: trailing bytes in blocks batch")
+	}
+	return out, nil
+}
+
+func writeFrame(w io.Writer, msgType byte, payload []byte) error {
+	if len(payload)+1 > maxP2PMsgSize {
+		return errors.New("p2p: frame too large")
+	}
+	var hdr [5]byte
+	binary.BigEndian.PutUint32(hdr[:4], uint32(1+len(payload)))
+	hdr[4] = msgType
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		_, err := w.Write(payload)
+		return err
+	}
+	return nil
+}
+
+func readFrame(r io.Reader) (byte, []byte, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return 0, nil, err
+	}
+	sz := binary.BigEndian.Uint32(lenBuf[:])
+	if sz == 0 || sz > maxP2PMsgSize {
+		return 0, nil, fmt.Errorf("p2p: invalid frame size %d", sz)
+	}
+	buf := make([]byte, sz)
+	if _, err := io.ReadFull(io.LimitReader(r, int64(sz)), buf); err != nil {
+		return 0, nil, err
+	}
+	return buf[0], buf[1:], nil
+}
+
+func (n *Node) penalize(pid peer.ID, pts int) {
+	n.mu.Lock()
+	n.banScores[pid] += pts
+	shouldBan := n.banScores[pid] >= banThreshold
+	if shouldBan {
+		n.banned[pid] = time.Now().Add(banDuration)
+	}
+	n.mu.Unlock()
+	if shouldBan {
+		_ = n.host.Network().ClosePeer(pid)
+	}
+}
+
+func (n *Node) isBanned(pid peer.ID) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	exp, ok := n.banned[pid]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(n.banned, pid)
+		delete(n.banScores, pid)
+		return false
+	}
+	return true
+}

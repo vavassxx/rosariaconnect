@@ -42,6 +42,7 @@
 | `github.com/decred/dcrd/dcrec/secp256k1/v4` | secp256k1 и EC-Schnorr-DCRv0 | ISC | S1 |
 | `modernc.org/sqlite` | Встроенное хранилище SQLite на чистом Go (без cgo) | BSD-3-Clause | S3 |
 | `golang.org/x/crypto` | Argon2id и scrypt на чистом Go (без cgo) | BSD-3-Clause | S5 |
+| `github.com/libp2p/go-libp2p` | P2P-сеть, discovery и транспорт цепи | Apache-2.0 / MIT | S8 |
 
 ## Benchmark PoW (Этап S5)
 
