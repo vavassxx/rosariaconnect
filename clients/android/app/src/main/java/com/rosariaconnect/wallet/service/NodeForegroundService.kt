@@ -26,6 +26,7 @@ class NodeForegroundService : Service() {
         const val EXTRA_PASS = "pass"
         const val EXTRA_DB = "db"
         const val EXTRA_BOOTSTRAP = "bootstrap"
+        const val EXTRA_TUNNEL_MODE = "tunnel_mode"
 
         private const val CHANNEL_ID = "rosaria_node_service"
         private const val NOTIF_ID = 2001
@@ -54,6 +55,7 @@ class NodeForegroundService : Service() {
         val pass = intent?.getStringExtra(EXTRA_PASS)
         val db = intent?.getStringExtra(EXTRA_DB)
         val bootstrap = intent?.getStringExtra(EXTRA_BOOTSTRAP).orEmpty()
+        val tunnelMode = intent?.getStringExtra(EXTRA_TUNNEL_MODE) ?: "bore"
 
         if (backup != null && pass != null && db != null) {
             executor.execute {
@@ -64,9 +66,10 @@ class NodeForegroundService : Service() {
                         db,
                         "/ip4/0.0.0.0/tcp/19777",
                         "/ip4/0.0.0.0/tcp/19888",
-                        bootstrap
+                        bootstrap,
+                        tunnelMode
                     )
-                    updateNotification("Node + Relay active (Keep-Awake • NAT)")
+                    updateNotification("Node + Relay active (Keep-Awake • $tunnelMode)")
                 } catch (t: Throwable) {
                     updateNotification("Node error: ${t.message}")
                 }

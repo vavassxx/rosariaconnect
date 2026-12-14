@@ -80,7 +80,7 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	}
 
 	// Start full node + relay with NAT traversal enabled, verify status, and stop cleanly.
-	statusJSON, err := StartNodeAndRelay(bk, "android-pass", dbPath, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0", "")
+	statusJSON, err := StartNodeAndRelay(bk, "android-pass", dbPath, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0", "", "none")
 	if err != nil {
 		t.Fatalf("StartNodeAndRelay: %v", err)
 	}

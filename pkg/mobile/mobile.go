@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/p2p"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
+	"github.com/vavassxx/rosariaconnect/internal/tunnel"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
@@ -355,10 +357,13 @@ func FetchMessagesFromRelay(backupJSON []byte, passphrase, relayMaddr string) (s
 }
 
 type nodeRelayHandle struct {
-	cancel context.CancelFunc
-	store  *storage.Store
-	p2p    *p2p.Node
-	relay  *messenger.Node
+	cancel     context.CancelFunc
+	store      *storage.Store
+	p2p        *p2p.Node
+	relay      *messenger.Node
+	p2pTun     *tunnel.Tunnel
+	relayTun   *tunnel.Tunnel
+	tunnelMode string
 }
 
 var (
@@ -366,8 +371,27 @@ var (
 	activeNode *nodeRelayHandle
 )
 
-// StartNodeAndRelay starts a persistent L1 P2P full node and an E2EE messenger relay with NAT traversal.
-func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, listenRelay, bootstrapCSV string) (string, error) {
+func extractLocalPortAndPeer(addrs []string) (port string, peerID string) {
+	for _, a := range addrs {
+		parts := strings.Split(a, "/")
+		var p, pid string
+		for i := 0; i+1 < len(parts); i++ {
+			if parts[i] == "tcp" && p == "" {
+				p = parts[i+1]
+			}
+			if parts[i] == "p2p" && pid == "" {
+				pid = parts[i+1]
+			}
+		}
+		if p != "" && pid != "" {
+			return p, pid
+		}
+	}
+	return "", ""
+}
+
+// StartNodeAndRelay starts a persistent L1 P2P full node and an E2EE messenger relay with CGNAT tunneling.
+func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, listenRelay, bootstrapCSV, tunnelMode string) (string, error) {
 	nodeMu.Lock()
 	defer nodeMu.Unlock()
 	if activeNode != nil {
@@ -433,16 +457,33 @@ func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, li
 		return "", err
 	}
 
+	var p2pTun, relayTun *tunnel.Tunnel
+	if mode := strings.ToLower(strings.TrimSpace(tunnelMode)); mode != "" && mode != tunnel.ModeNone {
+		if p2pPort, _ := extractLocalPortAndPeer(p2pNode.Addrs()); p2pPort != "" {
+			if t, err := tunnel.Start(ctx, mode, "", "127.0.0.1:"+p2pPort); err == nil {
+				p2pTun = t
+			}
+		}
+		if relayPort, _ := extractLocalPortAndPeer(relayNode.Addrs()); relayPort != "" {
+			if t, err := tunnel.Start(ctx, mode, "", "127.0.0.1:"+relayPort); err == nil {
+				relayTun = t
+			}
+		}
+	}
+
 	activeNode = &nodeRelayHandle{
-		cancel: cancel,
-		store:  st,
-		p2p:    p2pNode,
-		relay:  relayNode,
+		cancel:     cancel,
+		store:      st,
+		p2p:        p2pNode,
+		relay:      relayNode,
+		p2pTun:     p2pTun,
+		relayTun:   relayTun,
+		tunnelMode: tunnelMode,
 	}
 	return nodeRelayStatusLocked(), nil
 }
 
-// StopNodeAndRelay stops the active full node and messenger relay if running.
+// StopNodeAndRelay stops the active full node, messenger relay, and CGNAT tunnels if running.
 func StopNodeAndRelay() error {
 	nodeMu.Lock()
 	h := activeNode
@@ -450,6 +491,12 @@ func StopNodeAndRelay() error {
 	nodeMu.Unlock()
 	if h == nil {
 		return nil
+	}
+	if h.p2pTun != nil {
+		h.p2pTun.Close()
+	}
+	if h.relayTun != nil {
+		h.relayTun.Close()
 	}
 	h.cancel()
 	if h.relay != nil {
@@ -471,22 +518,39 @@ func NodeAndRelayStatusJSON() (string, error) {
 	return nodeRelayStatusLocked(), nil
 }
 
+func formatPublicMultiaddr(tun *tunnel.Tunnel, localAddrs []string) string {
+	host, port := tun.PublicAddr()
+	if host == "" || port <= 0 {
+		return ""
+	}
+	_, pid := extractLocalPortAndPeer(localAddrs)
+	if pid == "" {
+		return fmt.Sprintf("/dns4/%s/tcp/%d", host, port)
+	}
+	return fmt.Sprintf("/dns4/%s/tcp/%d/p2p/%s", host, port, pid)
+}
+
 func nodeRelayStatusLocked() string {
 	if activeNode == nil {
 		b, _ := json.Marshal(map[string]any{"running": false})
 		return string(b)
 	}
 	m := activeNode.p2p.Metrics()
+	p2pAddrs := activeNode.p2p.Addrs()
+	relayAddrs := activeNode.relay.Addrs()
 	b, _ := json.Marshal(map[string]any{
-		"running":         true,
-		"p2p_addrs":       activeNode.p2p.Addrs(),
-		"relay_addrs":     activeNode.relay.Addrs(),
-		"peers_count":     m.PeersCount,
-		"tip_height":      m.TipHeight,
-		"utxo_count":      m.UTXOCount,
-		"mempool_size":    m.MempoolSize,
-		"blocks_received": m.BlocksReceived,
-		"txs_received":    m.TxsReceived,
+		"running":           true,
+		"tunnel_mode":       activeNode.tunnelMode,
+		"public_p2p_addr":   formatPublicMultiaddr(activeNode.p2pTun, p2pAddrs),
+		"public_relay_addr": formatPublicMultiaddr(activeNode.relayTun, relayAddrs),
+		"p2p_addrs":         p2pAddrs,
+		"relay_addrs":       relayAddrs,
+		"peers_count":       m.PeersCount,
+		"tip_height":        m.TipHeight,
+		"utxo_count":        m.UTXOCount,
+		"mempool_size":      m.MempoolSize,
+		"blocks_received":   m.BlocksReceived,
+		"txs_received":      m.TxsReceived,
 	})
 	return string(b)
 }

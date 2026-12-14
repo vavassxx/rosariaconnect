@@ -96,32 +96,41 @@ class NetworkFragment : Fragment() {
         }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
         root.addView(rpcCard)
 
-        // Embedded Full Node + Messenger Relay (NAT + Keep-Awake)
+        // Embedded Full Node + Messenger Relay (CGNAT Tunnel + Keep-Awake)
         val (embCard, embBox) = Theme.sectionCard(ctx, alt = true)
-        embBox.addView(Theme.heading(ctx, "Full Node + Relay (NAT & Keep-Awake)"))
+        embBox.addView(Theme.heading(ctx, "Full Node + Relay (CGNAT & Keep-Awake)"))
         embBox.addView(
             Theme.caption(
                 ctx,
-                "Runs L1 P2P node (:19777) + E2EE relay (:19888) with UPnP/NAT-PMP & WakeLock.",
+                "Exposes L1 P2P (:19777) + E2EE relay (:19888) through mobile CGNAT via Bore/Pinggy.",
                 Theme.TextSecondary,
                 12f
             ).apply { setPadding(0, 0, 0, ctx.dp(8)) }
         )
+        val tunnelModes = arrayOf("bore", "pinggy", "none")
+        val tunnelLabels = arrayOf("Tunnel: Bore (bore.pub:7835)", "Tunnel: Pinggy (SSH :443)", "Tunnel: Local / UPnP Only")
+        var tunnelIdx = 0
+        lateinit var modeBtn: com.google.android.material.button.MaterialButton
+        modeBtn = Theme.secondaryButton(ctx, tunnelLabels[0], Theme.Primary) {
+            tunnelIdx = (tunnelIdx + 1) % tunnelModes.size
+            modeBtn.text = tunnelLabels[tunnelIdx]
+        }
+        embBox.addView(modeBtn)
         val (bootTil, bootEdit) = Theme.inputField(ctx, "Bootstrap Multiaddr (optional)")
         embBox.addView(bootTil)
         embeddedNodeView = Theme.monoBadge(ctx, "Status: STOPPED").apply {
             setOnClickListener {
                 val txt = text?.toString().orEmpty()
-                if (txt.contains("/p2p/")) Theme.copyToClipboard(ctx, "Node/Relay Info", txt)
+                if (txt.contains("/p2p/")) Theme.copyToClipboard(ctx, "Public Node/Relay Info", txt)
             }
         }
         embBox.addView(embeddedNodeView)
 
         val startBtn = Theme.primaryButton(ctx, "Start Node + Relay") {
             try {
-                repo.startNodeRelayService(bootEdit.text?.toString().orEmpty())
-                embeddedNodeView.text = "Starting Keep-Awake service..."
-                embeddedNodeView.postDelayed({ refreshEmbeddedStatus() }, 1200L)
+                repo.startNodeRelayService(bootEdit.text?.toString().orEmpty(), tunnelModes[tunnelIdx])
+                embeddedNodeView.text = "Starting Keep-Awake + ${tunnelModes[tunnelIdx]} tunnel..."
+                embeddedNodeView.postDelayed({ refreshEmbeddedStatus() }, 2000L)
             } catch (e: Exception) {
                 Toast.makeText(ctx, e.message, Toast.LENGTH_LONG).show()
             }
@@ -148,15 +157,18 @@ class NetworkFragment : Fragment() {
                     embeddedNodeView.text = "Status: STOPPED"
                     return@runAsync
                 }
-                val p2p = st.optJSONArray("p2p_addrs")?.optString(0).orEmpty()
-                val relay = st.optJSONArray("relay_addrs")?.optString(0).orEmpty()
+                val pubP2P = st.optString("public_p2p_addr")
+                val pubRelay = st.optString("public_relay_addr")
+                val p2p = pubP2P.ifEmpty { st.optJSONArray("p2p_addrs")?.optString(0).orEmpty() }
+                val relay = pubRelay.ifEmpty { st.optJSONArray("relay_addrs")?.optString(0).orEmpty() }
+                val mode = st.optString("tunnel_mode", "none")
                 val peers = st.optInt("peers_count", 0)
                 val height = st.optLong("tip_height", 0L)
                 embeddedNodeView.text =
-                    "Status: RUNNING (Keep-Awake • NAT)\n" +
+                    "Status: RUNNING (Keep-Awake • tunnel=$mode)\n" +
                     "Tip: #$height • Peers: $peers\n" +
-                    "P2P: $p2p\n" +
-                    "Relay: $relay\n(tap to copy)"
+                    "Public P2P: $p2p\n" +
+                    "Public Relay: $relay\n(tap to copy)"
             },
             onError = { embeddedNodeView.text = "Status error: ${it.message}" }
         )
