@@ -24,7 +24,26 @@ const (
 	// DevnetInitialReserve is the small, publicly disclosed genesis reserve for devnet testing (100,000 RSRIA).
 	// Mainnet reserve size and vesting remain OPEN pending final governance review.
 	DevnetInitialReserve uint64 = 100_000 * types.Coin
+
+	// NodeRewardBps is the small block-subsidy share (2.00%) allocated to a node operator when configured.
+	NodeRewardBps uint64 = 200
+
+	// RelayRewardBps is the small block-subsidy share (1.00%) allocated to a messenger relay operator when configured.
+	RelayRewardBps uint64 = 100
 )
+
+// SplitBlockSubsidy deterministically splits subsidy into miner, node-holding, and relay-holding shares
+// using integer basis points (10,000 bps = 100%), guaranteeing miner + node + relay == subsidy.
+func SplitBlockSubsidy(subsidy uint64, hasNode, hasRelay bool) (miner, node, relay uint64) {
+	if hasNode {
+		node = (subsidy/10_000)*NodeRewardBps + ((subsidy%10_000)*NodeRewardBps)/10_000
+	}
+	if hasRelay {
+		relay = (subsidy/10_000)*RelayRewardBps + ((subsidy%10_000)*RelayRewardBps)/10_000
+	}
+	miner = subsidy - node - relay
+	return miner, node, relay
+}
 
 // BlockSubsidy returns the deterministic consensus block reward in base units for networkID at height.
 // Regtest uses a flat 50 RSRIA subsidy for deterministic testing; testnet/mainnet use the smooth

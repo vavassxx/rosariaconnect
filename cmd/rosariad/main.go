@@ -184,6 +184,8 @@ func cmdMine(args []string) error {
 	fs := flag.NewFlagSet("mine", flag.ContinueOnError)
 	dbPath := fs.String("db", "", "SQLite database path")
 	pubHex := fs.String("pub", "", "miner 33-byte compressed pubkey hex")
+	nodePubHex := fs.String("node-pub", "", "optional node operator pubkey hex (2% holding reward)")
+	relayPubHex := fs.String("relay-pub", "", "optional relay operator pubkey hex (1% holding reward)")
 	txsHex := fs.String("txs", "", "comma-separated canonical tx hex strings")
 	threads := fs.Int("threads", 1, "number of mining worker threads")
 	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
@@ -193,6 +195,21 @@ func cmdMine(args []string) error {
 	minerPub, err := crypto.ParsePubKeyHex(*pubHex)
 	if err != nil {
 		return err
+	}
+	var nodePub, relayPub [crypto.PubKeySize]byte
+	hasNode := strings.TrimSpace(*nodePubHex) != ""
+	if hasNode {
+		nodePub, err = crypto.ParsePubKeyHex(*nodePubHex)
+		if err != nil {
+			return fmt.Errorf("node-pub: %w", err)
+		}
+	}
+	hasRelay := strings.TrimSpace(*relayPubHex) != ""
+	if hasRelay {
+		relayPub, err = crypto.ParsePubKeyHex(*relayPubHex)
+		if err != nil {
+			return fmt.Errorf("relay-pub: %w", err)
+		}
 	}
 	st, netID, powFn, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
@@ -239,16 +256,24 @@ func cmdMine(args []string) error {
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextHeight)
 	subsidy := economics.BlockSubsidy(netID, nextHeight)
-	reward, carry := bits.Add64(subsidy, totalFees, 0)
+	minerSub, nodeReward, relayReward := economics.SplitBlockSubsidy(subsidy, hasNode, hasRelay)
+	minerTotal, carry := bits.Add64(minerSub, totalFees, 0)
 	if carry != 0 {
 		return errors.New("reward overflow")
+	}
+	cbOutputs := []types.TxOutput{{Value: minerTotal, RecipientPubKey: minerPub[:]}}
+	if hasNode && nodeReward > 0 {
+		cbOutputs = append(cbOutputs, types.TxOutput{Value: nodeReward, RecipientPubKey: nodePub[:]})
+	}
+	if hasRelay && relayReward > 0 {
+		cbOutputs = append(cbOutputs, types.TxOutput{Value: relayReward, RecipientPubKey: relayPub[:]})
 	}
 	cb := types.Tx{
 		Version:   types.CurrentSchemaVersion,
 		NetworkID: netID,
 		Type:      types.TxTypeCoinbase,
 		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-		Outputs:   []types.TxOutput{{Value: reward, RecipientPubKey: minerPub[:]}},
+		Outputs:   cbOutputs,
 	}
 
 	allTxs := append([]types.Tx{cb}, txs...)

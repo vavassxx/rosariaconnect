@@ -15,6 +15,10 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/types"
 )
 
+// DefaultRelayMessageReward is the small default per-message reward (0.00001 RSRIA = 10,000,000 base units)
+// paid to a relay operator upon verified E2EE message delivery.
+const DefaultRelayMessageReward uint64 = 10_000_000
+
 var (
 	ErrInvalidVoucher   = errors.New("messenger: invalid delivery voucher")
 	ErrInvalidReceipt   = errors.New("messenger: invalid delivery receipt")

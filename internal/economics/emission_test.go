@@ -61,3 +61,17 @@ func TestTenYearSimulation(t *testing.T) {
 	t.Logf("Y10: supply=%s RSRIA, infl=%d bps, size=%d MB",
 		new(big.Int).Div(y10.CumulativeSupply, coinBig), y10.AnnualInflationBps, y10.EstimatedChainSizeMB)
 }
+
+func TestSplitBlockSubsidy(t *testing.T) {
+	m, n, r := SplitBlockSubsidy(InitialBlockReward, true, true)
+	if m+n+r != InitialBlockReward {
+		t.Fatalf("sum mismatch: %d+%d+%d != %d", m, n, r, InitialBlockReward)
+	}
+	if n != 1*types.Coin || r != 500_000_000_000 {
+		t.Fatalf("unexpected split: miner=%d node=%d relay=%d", m, n, r)
+	}
+	mOnly, nZero, rZero := SplitBlockSubsidy(TailBlockReward, false, false)
+	if mOnly != TailBlockReward || nZero != 0 || rZero != 0 {
+		t.Fatalf("unexpected no-split: %d %d %d", mOnly, nZero, rZero)
+	}
+}
