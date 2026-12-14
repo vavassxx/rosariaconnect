@@ -59,12 +59,14 @@ type UTXOEntry struct {
 	PubKey     [crypto.PubKeySize]byte
 	Height     uint64
 	IsCoinbase bool
+	AssetID    types.Hash
 }
 
-// UTXOSet holds the active unspent transaction outputs and service registry in memory.
+// UTXOSet holds the active unspent transaction outputs, asset registry, and service registry in memory.
 type UTXOSet struct {
 	entries  map[types.OutPoint]UTXOEntry
 	services map[types.Hash]ServiceRecord
+	assets   map[types.Hash]AssetRecord
 }
 
 // NewUTXOSet creates an empty UTXOSet.
@@ -72,6 +74,7 @@ func NewUTXOSet() *UTXOSet {
 	return &UTXOSet{
 		entries:  make(map[types.OutPoint]UTXOEntry),
 		services: make(map[types.Hash]ServiceRecord),
+		assets:   make(map[types.Hash]AssetRecord),
 	}
 }
 
@@ -140,12 +143,16 @@ func (u *UTXOSet) Clone() *UTXOSet {
 	c := &UTXOSet{
 		entries:  make(map[types.OutPoint]UTXOEntry, len(u.entries)),
 		services: make(map[types.Hash]ServiceRecord, len(u.services)),
+		assets:   make(map[types.Hash]AssetRecord, len(u.assets)),
 	}
 	for k, v := range u.entries {
 		c.entries[k] = v
 	}
 	for k, v := range u.services {
 		c.services[k] = v
+	}
+	for k, v := range u.assets {
+		c.assets[k] = v
 	}
 	return c
 }
@@ -180,6 +187,9 @@ func (u *UTXOSet) StateHash(networkID, version uint32) types.Hash {
 			buf = append(buf, 1)
 		} else {
 			buf = append(buf, 0)
+		}
+		if e.AssetID != (types.Hash{}) {
+			buf = append(buf, e.AssetID[:]...)
 		}
 	}
 
@@ -231,7 +241,8 @@ func (u *UTXOSet) ValidateTxAtHeight(tx *types.Tx, expectedNetworkID uint32, blo
 		return 0, 0, fmt.Errorf("%w: tx weight %d > %d", ErrWeightExceeded, weight.TxWeight(tx), weight.MaxTxWeight)
 	}
 	if tx.Type != types.TxTypeTransfer && tx.Type != types.TxTypeBurn &&
-		tx.Type != types.TxTypeServiceAnnouncement && tx.Type != types.TxTypeServiceUpdate {
+		tx.Type != types.TxTypeServiceAnnouncement && tx.Type != types.TxTypeServiceUpdate &&
+		!isAssetTxType(tx.Type) {
 		return 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedTxType, tx.Type)
 	}
 	if tx.Type == types.TxTypeTransfer && len(tx.Payload) > 0 {
@@ -253,7 +264,7 @@ func (u *UTXOSet) ValidateTxAtHeight(tx *types.Tx, expectedNetworkID uint32, blo
 	}
 
 	seen := make(map[types.OutPoint]struct{}, len(tx.Inputs))
-	var totalIn uint64
+	inByAsset := make(map[types.Hash]uint64, 2)
 	for i, in := range tx.Inputs {
 		if in.PrevOut.IsZero() {
 			return 0, 0, fmt.Errorf("%w: zero outpoint at input %d", ErrMissingUTXO, i)
@@ -283,30 +294,44 @@ func (u *UTXOSet) ValidateTxAtHeight(tx *types.Tx, expectedNetworkID uint32, blo
 			return 0, 0, fmt.Errorf("ledger: input %d signature invalid: %w", i, err)
 		}
 
-		totalIn, err = safeAdd(totalIn, entry.Value)
+		inByAsset[entry.AssetID], err = safeAdd(inByAsset[entry.AssetID], entry.Value)
 		if err != nil {
 			return 0, 0, err
 		}
 	}
 
-	var totalOut uint64
+	outByAsset := make(map[types.Hash]uint64, 2)
+	burnedAssets := make(map[types.Hash]uint64)
 	for i, out := range tx.Outputs {
 		if out.Value == 0 {
 			return 0, 0, fmt.Errorf("%w: output %d has zero value", ErrInvalidAmount, i)
 		}
 		if len(out.RecipientPubKey) == 0 {
-			if tx.Type != types.TxTypeBurn {
-				return 0, 0, fmt.Errorf("ledger: output %d has empty recipient in non-burn tx", i)
-			}
-			burned, err = safeAdd(burned, out.Value)
-			if err != nil {
-				return 0, 0, err
+			if out.AssetID == (types.Hash{}) {
+				if tx.Type != types.TxTypeBurn {
+					return 0, 0, fmt.Errorf("ledger: output %d has empty recipient in non-burn tx", i)
+				}
+				var err error
+				burned, err = safeAdd(burned, out.Value)
+				if err != nil {
+					return 0, 0, err
+				}
+			} else {
+				if tx.Type != types.TxTypeAssetBurn {
+					return 0, 0, fmt.Errorf("ledger: output %d has empty asset recipient in non-asset-burn tx", i)
+				}
+				var err error
+				burnedAssets[out.AssetID], err = safeAdd(burnedAssets[out.AssetID], out.Value)
+				if err != nil {
+					return 0, 0, err
+				}
 			}
 		} else if err := crypto.ValidatePubKey(out.RecipientPubKey); err != nil {
 			return 0, 0, fmt.Errorf("ledger: output %d invalid pubkey: %w", i, err)
 		}
 
-		totalOut, err = safeAdd(totalOut, out.Value)
+		var err error
+		outByAsset[out.AssetID], err = safeAdd(outByAsset[out.AssetID], out.Value)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -315,10 +340,16 @@ func (u *UTXOSet) ValidateTxAtHeight(tx *types.Tx, expectedNetworkID uint32, blo
 	if tx.Type == types.TxTypeBurn && burned == 0 {
 		return 0, 0, fmt.Errorf("%w: burn tx must have at least one burn output", ErrInvalidAmount)
 	}
-	if totalIn < totalOut {
-		return 0, 0, fmt.Errorf("%w: inputs %d < outputs %d", ErrInsufficientInputs, totalIn, totalOut)
+	totalInRSRIA := inByAsset[types.Hash{}]
+	totalOutRSRIA := outByAsset[types.Hash{}]
+	if totalInRSRIA < totalOutRSRIA {
+		return 0, 0, fmt.Errorf("%w: RSRIA inputs %d < outputs %d", ErrInsufficientInputs, totalInRSRIA, totalOutRSRIA)
 	}
-	return totalIn - totalOut, burned, nil
+	fee = totalInRSRIA - totalOutRSRIA
+	if err := u.validateAssetConservation(tx, fee, inByAsset, outByAsset, burnedAssets); err != nil {
+		return 0, 0, err
+	}
+	return fee, burned, nil
 }
 
 func (u *UTXOSet) validateServicePayload(tx *types.Tx) error {
@@ -401,7 +432,11 @@ func (u *UTXOSet) applyTx(tx *types.Tx, height uint64, isCoinbase bool) {
 			PubKey:     pk,
 			Height:     height,
 			IsCoinbase: isCoinbase,
+			AssetID:    out.AssetID,
 		}
+	}
+	if isAssetTxType(tx.Type) {
+		u.applyAssetTx(tx, height)
 	}
 	switch tx.Type {
 	case types.TxTypeServiceAnnouncement:
@@ -471,6 +506,9 @@ func validateCoinbase(cb *types.Tx, expectedNetworkID uint32, height uint64, max
 	for i, out := range cb.Outputs {
 		if out.Value == 0 {
 			return fmt.Errorf("%w: coinbase output %d is zero", ErrInvalidAmount, i)
+		}
+		if out.AssetID != (types.Hash{}) {
+			return fmt.Errorf("%w: coinbase output %d must be native RSRIA", ErrInvalidCoinbase, i)
 		}
 		if err := crypto.ValidatePubKey(out.RecipientPubKey); err != nil {
 			return fmt.Errorf("%w: coinbase output %d: %v", ErrInvalidCoinbase, i, err)
@@ -551,5 +589,6 @@ func (u *UTXOSet) ApplyBlock(blk *types.Block, expectedNetworkID uint32, blockRe
 
 	u.entries = staged.entries
 	u.services = staged.services
+	u.assets = staged.assets
 	return nil
 }

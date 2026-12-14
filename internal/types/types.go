@@ -36,6 +36,11 @@ const (
 	TxTypeBurn                TxType = 3
 	TxTypeServiceAnnouncement TxType = 4
 	TxTypeServiceUpdate       TxType = 5
+	TxTypeAssetCreate         TxType = 6
+	TxTypeAssetMint           TxType = 7
+	TxTypeAssetBurn           TxType = 8
+	TxTypeAssetAuthTransfer   TxType = 9
+	TxTypeAssetAuthRevoke     TxType = 10
 )
 
 // Hash is a 32-byte SHA-256 digest.
@@ -60,9 +65,11 @@ type TxInput struct {
 }
 
 // TxOutput creates a new UTXO (or an unspendable BURN output when RecipientPubKey is empty).
+// AssetID == Hash{} (all zeros) represents native RSRIA.
 type TxOutput struct {
 	Value           uint64
 	RecipientPubKey []byte
+	AssetID         Hash
 }
 
 // Tx represents a RosariaConnect transaction.

@@ -266,7 +266,7 @@ class WalletRepository(private val ctx: Context) {
 
     fun exportBackupText(): String = walletFile.readText()
 
-    fun startNodeRelayService(bootstrap: String, tunnelMode: String = "bore") {
+    fun startNodeRelayService(bootstrap: String) {
         val pass = requirePass()
         val intent = Intent(ctx, NodeForegroundService::class.java).apply {
             action = NodeForegroundService.ACTION_START
@@ -274,11 +274,10 @@ class WalletRepository(private val ctx: Context) {
             putExtra(NodeForegroundService.EXTRA_PASS, pass)
             putExtra(NodeForegroundService.EXTRA_DB, chainDbFile().absolutePath)
             putExtra(NodeForegroundService.EXTRA_BOOTSTRAP, bootstrap.trim())
-            putExtra(NodeForegroundService.EXTRA_TUNNEL_MODE, tunnelMode)
         }
         ContextCompat.startForegroundService(ctx, intent)
-        addLog("Started Keep-Awake Node+Relay ($tunnelMode)")
-        notifications.post("Node + Relay Started", "Keep-Awake • CGNAT tunnel: $tunnelMode")
+        addLog("Started Keep-Awake Node+Relay service")
+        notifications.post("Node + Relay Started", "Running with Keep-Awake service")
     }
 
     fun stopNodeRelayService() {

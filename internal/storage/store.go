@@ -21,7 +21,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentDBSchemaVersion = 3
+const currentDBSchemaVersion = 4
 
 var (
 	ErrUnsupportedSchema = errors.New("storage: unsupported database schema version")
@@ -230,10 +230,14 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 		if err != nil {
 			return err
 		}
+		assetUndoData, err := buildAssetUndo(staged, blk)
+		if err != nil {
+			return err
+		}
 		if err := staged.ApplyBlock(blk, s.networkID, blockReward); err != nil {
 			return err
 		}
-		if err := s.commitExtend(blk, blkHash, newWork, undoData, svcUndoData, staged); err != nil {
+		if err := s.commitExtend(blk, blkHash, newWork, undoData, svcUndoData, assetUndoData, staged); err != nil {
 			return err
 		}
 		s.utxo = staged
@@ -355,7 +359,7 @@ func (s *Store) getIndexMeta(h types.Hash) (height uint64, work *big.Int, inMain
 	return binary.LittleEndian.Uint64(hBytes), new(big.Int).SetBytes(wBytes), mainFlag != 0, nil
 }
 
-func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.Int, undoData, svcUndoData []byte, staged *ledger.UTXOSet) error {
+func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.Int, undoData, svcUndoData, assetUndoData []byte, staged *ledger.UTXOSet) error {
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -368,7 +372,7 @@ func (s *Store) commitExtend(blk *types.Block, blkHash types.Hash, newWork *big.
 	); err != nil {
 		return err
 	}
-	if err := connectBlockTx(tx, blk, blkHash, newWork, undoData, svcUndoData, staged); err != nil {
+	if err := connectBlockTx(tx, blk, blkHash, newWork, undoData, svcUndoData, assetUndoData, staged); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -460,10 +464,14 @@ func (s *Store) reorgTo(newTip *types.Block, newTipHash types.Hash, newTipWork *
 		if err != nil {
 			return err
 		}
+		assetUndoData, err := buildAssetUndo(staged, &item.blk)
+		if err != nil {
+			return err
+		}
 		if err := staged.ApplyBlock(&item.blk, s.networkID, blockReward); err != nil {
 			return fmt.Errorf("reorg connect height %d: %w", item.blk.Header.Height, err)
 		}
-		if err := connectBlockTx(tx, &item.blk, item.hash, item.work, undoData, svcUndoData, staged); err != nil {
+		if err := connectBlockTx(tx, &item.blk, item.hash, item.work, undoData, svcUndoData, assetUndoData, staged); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE block_index SET in_main = 1 WHERE hash = ?`, item.hash[:]); err != nil {
@@ -569,6 +577,9 @@ func (s *Store) pruneLocked(keepRecent uint64) (int64, error) {
 			return 0, err
 		}
 		if _, err := tx.Exec(`DELETE FROM service_undo WHERE hash = ?`, item.hash); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM asset_undo WHERE hash = ?`, item.hash); err != nil {
 			return 0, err
 		}
 	}
@@ -710,6 +721,35 @@ func migrate(db *sql.DB) error {
 				return fmt.Errorf("storage: migrate v3: %w", err)
 			}
 		}
+		ver = 3
+	}
+
+	if ver == 3 {
+		stmts := []string{
+			`ALTER TABLE utxos ADD COLUMN asset_id BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000';`,
+			`CREATE TABLE IF NOT EXISTS assets (
+				asset_id BLOB PRIMARY KEY,
+				creator_pub BLOB NOT NULL,
+				issuer_pub BLOB NOT NULL,
+				name TEXT NOT NULL,
+				symbol TEXT NOT NULL,
+				decimals INTEGER NOT NULL,
+				supply BLOB NOT NULL,
+				max_supply BLOB NOT NULL,
+				auth_active INTEGER NOT NULL,
+				metadata_hash BLOB NOT NULL,
+				created_height BLOB NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS asset_undo (
+				hash BLOB PRIMARY KEY,
+				data BLOB NOT NULL
+			);`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("storage: migrate v4: %w", err)
+			}
+		}
 		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentDBSchemaVersion)); err != nil {
 			return err
 		}
@@ -838,7 +878,10 @@ func (s *Store) initOrLoad(genesis types.Block, genesisReward uint64) error {
 	if err := s.loadUTXOs(); err != nil {
 		return err
 	}
-	return s.loadServices()
+	if err := s.loadServices(); err != nil {
+		return err
+	}
+	return s.loadAssets()
 }
 
 func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash, genWork *big.Int) error {
@@ -859,13 +902,13 @@ func (s *Store) initGenesis(genesis types.Block, genesisHash types.Hash, genWork
 	); err != nil {
 		return err
 	}
-	if err := connectBlockTx(tx, &genesis, genesisHash, genWork, encodeUndo(nil), []byte("[]"), nil); err != nil {
+	if err := connectBlockTx(tx, &genesis, genesisHash, genWork, encodeUndo(nil), []byte("[]"), []byte("[]"), nil); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *big.Int, undoData, svcUndoData []byte, staged *ledger.UTXOSet) error {
+func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *big.Int, undoData, svcUndoData, assetUndoData []byte, staged *ledger.UTXOSet) error {
 	hBytes := encodeUint64(blk.Header.Height)
 	raw := blk.MarshalCanonical()
 	if _, err := tx.Exec(`INSERT INTO blocks (height, hash, raw) VALUES (?, ?, ?)`, hBytes, blkHash[:], raw); err != nil {
@@ -875,6 +918,9 @@ func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *b
 		return err
 	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO service_undo (hash, data) VALUES (?, ?)`, blkHash[:], svcUndoData); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO asset_undo (hash, data) VALUES (?, ?)`, blkHash[:], assetUndoData); err != nil {
 		return err
 	}
 
@@ -903,8 +949,8 @@ func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *b
 				continue
 			}
 			if _, err := tx.Exec(
-				`INSERT INTO utxos (txid, vout, value, pubkey, height, is_coinbase) VALUES (?, ?, ?, ?, ?, ?)`,
-				txid[:], vout, encodeUint64(out.Value), out.RecipientPubKey, hBytes, cbFlag,
+				`INSERT INTO utxos (txid, vout, value, pubkey, height, is_coinbase, asset_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				txid[:], vout, encodeUint64(out.Value), out.RecipientPubKey, hBytes, cbFlag, out.AssetID[:],
 			); err != nil {
 				return err
 			}
@@ -917,6 +963,9 @@ func connectBlockTx(tx *sql.Tx, blk *types.Block, blkHash types.Hash, cumWork *b
 					}
 				}
 			}
+		}
+		if err := applyAssetBlockTx(tx, staged, t); err != nil {
+			return err
 		}
 	}
 
@@ -963,8 +1012,8 @@ func disconnectBlockTx(tx *sql.Tx, staged *ledger.UTXOSet, blk *types.Block, blk
 			cbFlag = 1
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO utxos (txid, vout, value, pubkey, height, is_coinbase) VALUES (?, ?, ?, ?, ?, ?)`,
-			s.OutPoint.TxID[:], s.OutPoint.Vout, encodeUint64(s.Entry.Value), s.Entry.PubKey[:], encodeUint64(s.Entry.Height), cbFlag,
+			`INSERT INTO utxos (txid, vout, value, pubkey, height, is_coinbase, asset_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			s.OutPoint.TxID[:], s.OutPoint.Vout, encodeUint64(s.Entry.Value), s.Entry.PubKey[:], encodeUint64(s.Entry.Height), cbFlag, s.Entry.AssetID[:],
 		); err != nil {
 			return err
 		}
@@ -999,7 +1048,7 @@ func disconnectBlockTx(tx *sql.Tx, staged *ledger.UTXOSet, blk *types.Block, blk
 			}
 		}
 	}
-	return nil
+	return restoreAssetUndoTx(tx, staged, blkHash)
 }
 
 type serviceUndoItem struct {
@@ -1150,7 +1199,7 @@ func decodeUndo(buf []byte) ([]ledger.OwnedUTXO, error) {
 }
 
 func (s *Store) loadUTXOs() error {
-	rows, err := s.db.Query(`SELECT txid, vout, value, pubkey, height, is_coinbase FROM utxos`)
+	rows, err := s.db.Query(`SELECT txid, vout, value, pubkey, height, is_coinbase, asset_id FROM utxos`)
 	if err != nil {
 		return err
 	}
@@ -1158,13 +1207,13 @@ func (s *Store) loadUTXOs() error {
 
 	u := ledger.NewUTXOSet()
 	for rows.Next() {
-		var txidBytes, valBytes, pkBytes, hBytes []byte
+		var txidBytes, valBytes, pkBytes, hBytes, aidBytes []byte
 		var vout uint32
 		var isCB int
-		if err := rows.Scan(&txidBytes, &vout, &valBytes, &pkBytes, &hBytes, &isCB); err != nil {
+		if err := rows.Scan(&txidBytes, &vout, &valBytes, &pkBytes, &hBytes, &isCB, &aidBytes); err != nil {
 			return err
 		}
-		if len(txidBytes) != 32 || len(valBytes) != 8 || len(pkBytes) != crypto.PubKeySize || len(hBytes) != 8 {
+		if len(txidBytes) != 32 || len(valBytes) != 8 || len(pkBytes) != crypto.PubKeySize || len(hBytes) != 8 || len(aidBytes) != 32 {
 			return errors.New("storage: corrupt utxo row")
 		}
 		var op types.OutPoint
@@ -1175,6 +1224,7 @@ func (s *Store) loadUTXOs() error {
 		copy(entry.PubKey[:], pkBytes)
 		entry.Height = binary.LittleEndian.Uint64(hBytes)
 		entry.IsCoinbase = isCB != 0
+		copy(entry.AssetID[:], aidBytes)
 		u.Insert(op, entry)
 	}
 	if err := rows.Err(); err != nil {

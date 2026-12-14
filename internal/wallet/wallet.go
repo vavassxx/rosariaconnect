@@ -400,6 +400,7 @@ func (w *Wallet) scanBlockLocked(src ChainSource, height uint64) error {
 					PubKey:     pk,
 					Height:     height,
 					IsCoinbase: i == 0,
+					AssetID:    out.AssetID,
 				}
 				touchesWallet = true
 			}
@@ -443,6 +444,9 @@ func (w *Wallet) Summary() Summary {
 	defer w.mu.Unlock()
 	var bal uint64
 	for _, u := range w.utxos {
+		if u.AssetID != (types.Hash{}) {
+			continue
+		}
 		sum, carry := bits.Add64(bal, u.Value, 0)
 		if carry == 0 {
 			bal = sum
@@ -526,6 +530,9 @@ func (w *Wallet) createTxOutputs(txType types.TxType, baseOutputs []types.TxOutp
 	var privs []*secp256k1.PrivateKey
 	var collected uint64
 	for op, u := range w.utxos {
+		if u.AssetID != (types.Hash{}) {
+			continue
+		}
 		priv, ok := w.keys[u.PubKey]
 		if !ok {
 			continue

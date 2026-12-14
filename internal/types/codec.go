@@ -108,6 +108,9 @@ func (out TxOutput) MarshalCanonical() []byte {
 	var b []byte
 	b = codec.AppendUint64(b, 1, out.Value)
 	b = codec.AppendBytes(b, 2, out.RecipientPubKey)
+	if out.AssetID != (Hash{}) {
+		b = codec.AppendBytes(b, 3, out.AssetID[:])
+	}
 	return b
 }
 
@@ -126,6 +129,14 @@ func (out *TxOutput) UnmarshalCanonical(raw []byte) error {
 				return codec.ErrInvalidWire
 			}
 			out.RecipientPubKey = append([]byte(nil), data...)
+		case 3:
+			if typ != protowire.BytesType || len(data) != 32 {
+				return codec.ErrInvalidWire
+			}
+			copy(out.AssetID[:], data)
+			if out.AssetID == (Hash{}) {
+				return codec.ErrInvalidWire
+			}
 		default:
 			return fmt.Errorf("%w: unknown TxOutput field %d", codec.ErrInvalidWire, num)
 		}
