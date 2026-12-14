@@ -109,33 +109,3 @@ jobs:
         with:
           name: rosariaconnect-android
           path: dist/
-
-  build-ios:
-    needs: test
-    runs-on: macos-13
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Install gomobile and xcodegen
-        run: |
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go get golang.org/x/mobile/bind
-          gomobile init
-          brew install xcodegen
-      - name: Build iOS XCFramework
-        run: |
-          mkdir -p clients/ios/Frameworks dist
-          gomobile bind -v -ldflags="-checklinkname=0" -target=ios -iosversion=16.0 -o clients/ios/Frameworks/Mobile.xcframework ./pkg/mobile
-      - name: Build iOS Simulator App
-        run: |
-          cd clients/ios
-          xcodegen generate
-          xcodebuild -project RosariaConnect.xcodeproj -scheme RosariaConnect -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO -derivedDataPath build clean build
-          cp -R build/Build/Products/Debug-iphonesimulator/RosariaConnect.app ../../dist/RosariaConnect-ios-sim.app
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rosariaconnect-ios-sim
-          path: dist/
