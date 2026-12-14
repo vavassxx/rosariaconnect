@@ -40,11 +40,19 @@ func DefaultGenesis(networkID uint32) (types.Block, error) {
 
 // OpenNetwork opens a chain database configured for regtest (sha256d) or devnet (testnet + Argon2id + DAA).
 func OpenNetwork(dbPath string, networkID uint32) (*Store, error) {
+	return OpenNetworkWithPruning(dbPath, networkID, 0)
+}
+
+// OpenNetworkWithPruning opens a chain database with optional bounded block history (keepRecent > 0).
+func OpenNetworkWithPruning(dbPath string, networkID uint32, keepRecent uint64) (*Store, error) {
 	gen, err := DefaultGenesis(networkID)
 	if err != nil {
 		return nil, err
 	}
-	opts := Options{PoWFunc: pow.HashSHA256d}
+	opts := Options{
+		PoWFunc:          pow.HashSHA256d,
+		KeepRecentBlocks: keepRecent,
+	}
 	if networkID == types.NetworkTestnet {
 		p := daa.DevnetParams()
 		opts.PoWFunc = pow.HashArgon2id

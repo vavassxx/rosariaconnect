@@ -31,26 +31,29 @@ var (
 	ErrDuplicateBlock    = errors.New("storage: block already exists")
 	ErrInvalidDifficulty = errors.New("storage: block bits do not match DAA target")
 	ErrInvalidTimestamp  = errors.New("storage: block timestamp precedes parent")
+	ErrBlockPruned       = errors.New("storage: block body pruned")
 	ErrNotFound          = errors.New("storage: not found")
 )
 
-// Options configures consensus PoW and DAA enforcement on Store.
+// Options configures consensus PoW, DAA, and bounded storage on Store.
 type Options struct {
-	PoWFunc   pow.HashFunc
-	DAAParams *daa.Params
+	PoWFunc          pow.HashFunc
+	DAAParams        *daa.Params
+	KeepRecentBlocks uint64 // 0 = archive mode (keep all block bodies)
 }
 
 // Store manages persistent chain state in SQLite with a single-writer lock.
 type Store struct {
-	mu        sync.Mutex
-	db        *sql.DB
-	networkID uint32
-	powFn     pow.HashFunc
-	daaParams *daa.Params
-	tipHeight uint64
-	tipHash   types.Hash
-	tipWork   *big.Int
-	utxo      *ledger.UTXOSet
+	mu               sync.Mutex
+	db               *sql.DB
+	networkID        uint32
+	powFn            pow.HashFunc
+	daaParams        *daa.Params
+	keepRecentBlocks uint64
+	tipHeight        uint64
+	tipHash          types.Hash
+	tipWork          *big.Int
+	utxo             *ledger.UTXOSet
 }
 
 // Open opens or initializes a RosariaConnect SQLite database at dbPath with default regtest PoW.
@@ -87,12 +90,13 @@ func OpenWithOptions(dbPath string, networkID uint32, genesis types.Block, genes
 		powFn = pow.HashSHA256d
 	}
 	s := &Store{
-		db:        db,
-		networkID: networkID,
-		powFn:     powFn,
-		daaParams: opts.DAAParams,
-		tipWork:   new(big.Int),
-		utxo:      ledger.NewUTXOSet(),
+		db:               db,
+		networkID:        networkID,
+		powFn:            powFn,
+		daaParams:        opts.DAAParams,
+		keepRecentBlocks: opts.KeepRecentBlocks,
+		tipWork:          new(big.Int),
+		utxo:             ledger.NewUTXOSet(),
 	}
 	if err := s.initOrLoad(genesis, genesisReward); err != nil {
 		_ = db.Close()
@@ -230,6 +234,9 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 		s.tipHeight = blk.Header.Height
 		s.tipHash = blkHash
 		s.tipWork = newWork
+		if s.keepRecentBlocks > 0 {
+			_, _ = s.pruneLocked(s.keepRecentBlocks)
+		}
 		return nil
 	}
 
@@ -477,6 +484,12 @@ func (s *Store) GetBlockByHeight(height uint64) (types.Block, error) {
 	var raw []byte
 	err := s.db.QueryRow(`SELECT raw FROM blocks WHERE height = ?`, encodeUint64(height)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
+		if height > 0 && height < s.tipHeight {
+			var idxCount int
+			if qErr := s.db.QueryRow(`SELECT COUNT(1) FROM block_index WHERE height = ? AND in_main = 1`, encodeUint64(height)).Scan(&idxCount); qErr == nil && idxCount > 0 {
+				return types.Block{}, ErrBlockPruned
+			}
+		}
 		return types.Block{}, ErrNotFound
 	}
 	if err != nil {
@@ -487,6 +500,76 @@ func (s *Store) GetBlockByHeight(height uint64) (types.Block, error) {
 		return types.Block{}, err
 	}
 	return blk, nil
+}
+
+// PruneOldBlocks deletes verified historical block bodies and undo logs older than
+// keepRecent blocks from the tip (preserving genesis and UTXO/service state).
+func (s *Store) PruneOldBlocks(keepRecent uint64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pruneLocked(keepRecent)
+}
+
+func (s *Store) pruneLocked(keepRecent uint64) (int64, error) {
+	if keepRecent == 0 || s.tipHeight <= keepRecent {
+		return 0, nil
+	}
+	cutoff := s.tipHeight - keepRecent
+	rows, err := s.db.Query(`SELECT height, hash FROM blocks`)
+	if err != nil {
+		return 0, err
+	}
+	type target struct {
+		hBytes []byte
+		hash   []byte
+	}
+	var toPrune []target
+	for rows.Next() {
+		var hb, hashb []byte
+		if err := rows.Scan(&hb, &hashb); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if len(hb) == 8 {
+			h := binary.LittleEndian.Uint64(hb)
+			if h > 0 && h <= cutoff {
+				toPrune = append(toPrune, target{hBytes: hb, hash: hashb})
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(toPrune) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var pruned int64
+	for _, item := range toPrune {
+		res, err := tx.Exec(`DELETE FROM blocks WHERE height = ?`, item.hBytes)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		pruned += n
+		if _, err := tx.Exec(`DELETE FROM undo WHERE hash = ?`, item.hash); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM service_undo WHERE hash = ?`, item.hash); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return pruned, nil
 }
 
 // GetBlockByHash loads and canonically decodes any indexed block by its header hash.

@@ -34,12 +34,12 @@ func networkConfig(devnet bool) (uint32, pow.HashFunc) {
 	return types.NetworkRegtest, pow.HashSHA256d
 }
 
-func openStore(dbPath string, devnet bool) (*storage.Store, uint32, pow.HashFunc, error) {
+func openStore(dbPath string, devnet bool, pruneKeep uint64) (*storage.Store, uint32, pow.HashFunc, error) {
 	if dbPath == "" {
 		return nil, 0, nil, errors.New("--db is required")
 	}
 	netID, powFn := networkConfig(devnet)
-	st, err := storage.OpenNetwork(dbPath, netID)
+	st, err := storage.OpenNetworkWithPruning(dbPath, netID, pruneKeep)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -124,7 +124,7 @@ func cmdStatus(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	st, netID, _, err := openStore(*dbPath, *devnet)
+	st, netID, _, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
 		return err
 	}
@@ -158,7 +158,7 @@ func cmdBalance(args []string) error {
 	if err != nil {
 		return err
 	}
-	st, _, _, err := openStore(*dbPath, *devnet)
+	st, _, _, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
 		return err
 	}
@@ -184,6 +184,7 @@ func cmdMine(args []string) error {
 	dbPath := fs.String("db", "", "SQLite database path")
 	pubHex := fs.String("pub", "", "miner 33-byte compressed pubkey hex")
 	txsHex := fs.String("txs", "", "comma-separated canonical tx hex strings")
+	threads := fs.Int("threads", 1, "number of mining worker threads")
 	devnet := fs.Bool("devnet", false, "use devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -192,7 +193,7 @@ func cmdMine(args []string) error {
 	if err != nil {
 		return err
 	}
-	st, netID, powFn, err := openStore(*dbPath, *devnet)
+	st, netID, powFn, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
 		return err
 	}
@@ -266,7 +267,9 @@ func cmdMine(args []string) error {
 		},
 		Transactions: allTxs,
 	}
-	pow.SolveWith(&blk.Header, powFn)
+	if err := pow.SolveContext(context.Background(), &blk.Header, powFn, pow.WorkerConfig{Threads: *threads}); err != nil {
+		return err
+	}
 
 	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
 		return err
@@ -299,7 +302,7 @@ func cmdApplyBlock(args []string) error {
 		return fmt.Errorf("unmarshal block: %w", err)
 	}
 
-	st, _, _, err := openStore(*dbPath, *devnet)
+	st, _, _, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
 		return err
 	}
@@ -355,7 +358,7 @@ func cmdSend(args []string) error {
 		outputs = append(outputs, types.TxOutput{Value: *amount, RecipientPubKey: toPub[:]})
 	}
 
-	st, netID, _, err := openStore(*dbPath, *devnet)
+	st, netID, _, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
 		return err
 	}
@@ -425,12 +428,13 @@ func cmdNode(args []string) error {
 	rpcAddr := fs.String("rpc-addr", "127.0.0.1:19778", "Core API listen address (TCP or unix:///path, empty to disable)")
 	rpcToken := fs.String("rpc-token", "", "Core API Bearer auth token")
 	rpcWrite := fs.Bool("rpc-write", true, "allow SubmitTransaction via Core API")
+	pruneKeep := fs.Uint64("prune-keep", 0, "keep only N recent block bodies (0 = archive mode)")
 	devnet := fs.Bool("devnet", false, "run with devnet (testnet + Argon2id + DAA)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	st, netID, powFn, err := openStore(*dbPath, *devnet)
+	st, netID, powFn, err := openStore(*dbPath, *devnet, *pruneKeep)
 	if err != nil {
 		return err
 	}

@@ -411,3 +411,46 @@ func TestStoreEnforcesPoWAndDAA(t *testing.T) {
 		t.Fatalf("expected ErrInvalidDifficulty at window boundary, got %v", err)
 	}
 }
+
+func TestPruneOldBlocksPreservesUTXOAndStateHash(t *testing.T) {
+	_, pub, _ := crypto.GenerateKey()
+	cb0 := makeCoinbaseTx(types.NetworkRegtest, 0, pub, ledger.RegtestBlockReward)
+	genesis := makeTestBlock(types.NetworkRegtest, 0, types.Hash{}, []types.Tx{cb0})
+
+	dbPath := filepath.Join(t.TempDir(), "pruned.db")
+	st, err := OpenWithOptions(dbPath, types.NetworkRegtest, genesis, ledger.RegtestBlockReward, Options{
+		PoWFunc:          pow.HashSHA256d,
+		KeepRecentBlocks: 2,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer st.Close()
+
+	prev := genesis.Header.Hash()
+	for h := uint64(1); h <= 5; h++ {
+		cb := makeCoinbaseTx(types.NetworkRegtest, h, pub, ledger.RegtestBlockReward)
+		b := makeTestBlock(types.NetworkRegtest, h, prev, []types.Tx{cb})
+		if err := st.ApplyBlock(&b, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("ApplyBlock h=%d: %v", h, err)
+		}
+		prev = b.Header.Hash()
+	}
+
+	wantState := st.StateHash()
+	wantCount := st.UTXOCount()
+
+	// Genesis (0) and recent blocks (4, 5) remain; blocks 1..3 are pruned.
+	if _, err := st.GetBlockByHeight(0); err != nil {
+		t.Fatalf("genesis should be preserved: %v", err)
+	}
+	if _, err := st.GetBlockByHeight(2); !errors.Is(err, ErrBlockPruned) {
+		t.Fatalf("expected ErrBlockPruned for height 2, got %v", err)
+	}
+	if _, err := st.GetBlockByHeight(5); err != nil {
+		t.Fatalf("recent block 5 should be preserved: %v", err)
+	}
+	if st.StateHash() != wantState || st.UTXOCount() != wantCount {
+		t.Fatalf("state hash or UTXO count changed after pruning")
+	}
+}

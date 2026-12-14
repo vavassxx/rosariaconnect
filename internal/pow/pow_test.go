@@ -1,9 +1,11 @@
 package pow
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/types"
 )
@@ -62,6 +64,25 @@ func TestPoWSolveCheckAndVector(t *testing.T) {
 	wHard, err := BlockWork(0x1d00ffff)
 	if err != nil || wHard.Cmp(wEasy) <= 0 {
 		t.Fatalf("expected harder target to produce greater work")
+	}
+}
+
+func TestWorkerSolveContextAndCancel(t *testing.T) {
+	h := sampleHeader(types.NetworkRegtest)
+	if err := SolveContext(t.Context(), &h, HashSHA256d, WorkerConfig{Threads: 2}); err != nil {
+		t.Fatalf("SolveContext failed: %v", err)
+	}
+	if err := CheckWith(&h, HashSHA256d); err != nil {
+		t.Fatalf("CheckWith after SolveContext failed: %v", err)
+	}
+
+	// Cancellation on an impossible/hard target must stop immediately.
+	hard := sampleHeader(types.NetworkRegtest)
+	hard.Bits = 0x1700ffff
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := SolveContext(ctx, &hard, HashSHA256d, WorkerConfig{Threads: 1, ThrottlePause: 5 * time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
 }
 

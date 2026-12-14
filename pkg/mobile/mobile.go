@@ -172,7 +172,12 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 	}
 
 	start := time.Now()
-	pow.SolveWith(&blk.Header, powFn)
+	if err := pow.SolveContext(context.Background(), &blk.Header, powFn, pow.WorkerConfig{
+		Threads:       1,
+		ThrottlePause: 2 * time.Millisecond,
+	}); err != nil {
+		return "", err
+	}
 	elapsedMs := time.Since(start).Milliseconds()
 
 	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
