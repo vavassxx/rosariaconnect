@@ -1,0 +1,100 @@
+package com.rosariaconnect.wallet.ui
+
+import android.os.Bundle
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.fragment.app.Fragment
+import com.rosariaconnect.wallet.MainActivity
+import com.rosariaconnect.wallet.data.WalletRepository
+import com.rosariaconnect.wallet.ui.Theme.dp
+
+/**
+ * Network participation tab: Local CPU Mining (Argon2id / Regtest) and Remote Core API node status.
+ */
+class NetworkFragment : Fragment() {
+
+    private lateinit var repo: WalletRepository
+    private lateinit var mineResultView: TextView
+    private lateinit var nodeStatusView: TextView
+
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+        val ctx = requireContext()
+        repo = (requireActivity() as MainActivity).repo
+
+        val scroll = ScrollView(ctx).apply { setBackgroundColor(Theme.Bg) }
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ctx.dp(16), ctx.dp(16), ctx.dp(16), ctx.dp(24))
+        }
+        scroll.addView(root)
+
+        // CPU Mining Card
+        val (mineCard, mineBox) = Theme.sectionCard(ctx, alt = true)
+        mineBox.addView(Theme.heading(ctx, "CPU Mining (${repo.networkLabel()})"))
+        mineBox.addView(
+            Theme.caption(
+                ctx,
+                "Mines the next block on local chain DB (1 thread, 2 ms thermal throttle).",
+                Theme.TextSecondary,
+                13f
+            ).apply { setPadding(0, 0, 0, ctx.dp(12)) }
+        )
+        mineResultView = Theme.monoBadge(ctx, "Idle — ready to mine")
+        mineBox.addView(mineResultView)
+        mineBox.addView(Theme.primaryButton(ctx, "Mine Next Block") {
+            mineResultView.text = "Mining block..."
+            repo.runAsync(
+                work = { repo.mineBlock() },
+                onSuccess = { res ->
+                    val h = res.optLong("height")
+                    val ms = res.optLong("elapsed_ms")
+                    val bal = Theme.formatRsria(res.optLong("balance"))
+                    val hash = res.optString("hash").take(16)
+                    mineResultView.text = "Block #$h mined in ${ms}ms\nHash: $hash...\nBalance: $bal"
+                },
+                onError = {
+                    mineResultView.text = "Mining failed: ${it.message}"
+                    Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show()
+                }
+            )
+        }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
+        root.addView(mineCard)
+
+        // Remote Core API Node Card
+        val (rpcCard, rpcBox) = Theme.sectionCard(ctx)
+        rpcBox.addView(Theme.heading(ctx, "Core API Node"))
+        val (urlTil, urlEdit) = Theme.inputField(ctx, "RPC Endpoint (http://host:19778)", initial = repo.rpcUrl)
+        val (tokTil, tokEdit) = Theme.inputField(ctx, "Bearer Token (optional)", initial = repo.rpcToken, password = true)
+        rpcBox.addView(urlTil)
+        if (repo.proMode) {
+            rpcBox.addView(tokTil)
+        }
+        nodeStatusView = Theme.monoBadge(ctx, "Not queried yet")
+        rpcBox.addView(nodeStatusView)
+        rpcBox.addView(Theme.secondaryButton(ctx, "Check Node Info", Theme.Primary) {
+            repo.rpcUrl = urlEdit.text?.toString().orEmpty()
+            if (repo.proMode) repo.rpcToken = tokEdit.text?.toString().orEmpty()
+            nodeStatusView.text = "Connecting..."
+            repo.runAsync(
+                work = { repo.remoteNetworkInfo() },
+                onSuccess = { info ->
+                    nodeStatusView.text =
+                        "Network ID: ${info.optLong("network_id")}\n" +
+                        "Tip Height: ${info.optLong("tip_height")}\n" +
+                        "API Version: ${info.optString("api_version")}"
+                },
+                onError = {
+                    nodeStatusView.text = "Unreachable: ${it.message}"
+                }
+            )
+        }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
+        root.addView(rpcCard)
+
+        return scroll
+    }
+}

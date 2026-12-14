@@ -109,6 +109,30 @@ func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, f
 	return hex.EncodeToString(tx.MarshalCanonical()), nil
 }
 
+// CreateBurnHex syncs with chainDBPath and builds a signed canonical BURN transaction hex.
+func CreateBurnHex(backupJSON []byte, passphrase string, amount, fee int64, memo, chainDBPath string) (string, error) {
+	if amount <= 0 || fee < 0 {
+		return "", errors.New("mobile: invalid amount or fee")
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
+	if err != nil {
+		return "", err
+	}
+	defer st.Close()
+	if err := w.Sync(st, nil); err != nil {
+		return "", err
+	}
+	tx, err := w.CreateBurn(uint64(amount), uint64(fee), memo)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tx.MarshalCanonical()), nil
+}
+
 // ValidateAddress checks whether pubHex is a valid 33-byte compressed secp256k1 public key.
 func ValidateAddress(pubHex string) error {
 	_, err := crypto.ParsePubKeyHex(pubHex)
@@ -220,6 +244,18 @@ func RemoteNetworkInfoJSON(endpoint, token string) (string, error) {
 // RemoteSubmitTx submits a signed canonical transaction hex to a remote Core API node.
 func RemoteSubmitTx(endpoint, token, txHex string) (string, error) {
 	return rosaria.NewClient(endpoint, token).SubmitTransaction(context.Background(), txHex)
+}
+
+// RemoteEstimateFee estimates the transaction fee in base units for targetWeight bytes.
+func RemoteEstimateFee(endpoint, token string, targetWeight int64) (int64, error) {
+	if targetWeight <= 0 {
+		targetWeight = 350
+	}
+	fee, err := rosaria.NewClient(endpoint, token).EstimateFee(context.Background(), uint64(targetWeight))
+	if err != nil {
+		return 0, err
+	}
+	return int64(fee), nil
 }
 
 // MessengerPubKey returns the 33-byte compressed public key used by the off-chain E2EE messenger.
