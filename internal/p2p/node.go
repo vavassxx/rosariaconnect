@@ -526,6 +526,10 @@ func decodeBlocksBatch(b []byte) ([]types.Block, error) {
 		return nil, errors.New("p2p: truncated blocks batch")
 	}
 	count := binary.LittleEndian.Uint32(b[:4])
+	// Each block entry requires at least 4 bytes for its length prefix plus >=1 byte of payload.
+	if uint64(count)*5 > uint64(len(b)-4) {
+		return nil, errors.New("p2p: batch count exceeds payload size")
+	}
 	off := 4
 	out := make([]types.Block, 0, count)
 	for i := uint32(0); i < count; i++ {
