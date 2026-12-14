@@ -78,4 +78,17 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(inboxJSON), &msgs); err != nil || len(msgs) != 1 || msgs[0]["text"] != "hello from mobile" {
 		t.Fatalf("unexpected mobile inbox: %s (err=%v)", inboxJSON, err)
 	}
+
+	// Start full node + relay with NAT traversal enabled, verify status, and stop cleanly.
+	statusJSON, err := StartNodeAndRelay(bk, "android-pass", dbPath, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0", "")
+	if err != nil {
+		t.Fatalf("StartNodeAndRelay: %v", err)
+	}
+	var stView map[string]any
+	if err := json.Unmarshal([]byte(statusJSON), &stView); err != nil || stView["running"] != true {
+		t.Fatalf("unexpected node+relay status: %s (err=%v)", statusJSON, err)
+	}
+	if err := StopNodeAndRelay(); err != nil {
+		t.Fatalf("StopNodeAndRelay: %v", err)
+	}
 }

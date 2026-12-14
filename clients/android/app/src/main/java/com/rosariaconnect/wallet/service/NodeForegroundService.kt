@@ -1,0 +1,162 @@
+package com.rosariaconnect.wallet.service
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import com.rosariaconnect.mobile.Mobile
+import java.util.concurrent.Executors
+
+/**
+ * Foreground Keep-Awake service that keeps the embedded L1 P2P full node and E2EE relay
+ * alive in the background with a PARTIAL_WAKE_LOCK and foreground OOM priority.
+ */
+class NodeForegroundService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.rosariaconnect.wallet.ACTION_START_NODE"
+        const val ACTION_STOP = "com.rosariaconnect.wallet.ACTION_STOP_NODE"
+        const val EXTRA_BACKUP = "backup"
+        const val EXTRA_PASS = "pass"
+        const val EXTRA_DB = "db"
+        const val EXTRA_BOOTSTRAP = "bootstrap"
+
+        private const val CHANNEL_ID = "rosaria_node_service"
+        private const val NOTIF_ID = 2001
+    }
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopNodeAndService()
+            return START_NOT_STICKY
+        }
+
+        promoteToForeground("Starting P2P Node + E2EE Relay (NAT traversal)...")
+        acquireWakeLock()
+
+        val backup = intent?.getByteArrayExtra(EXTRA_BACKUP)
+        val pass = intent?.getStringExtra(EXTRA_PASS)
+        val db = intent?.getStringExtra(EXTRA_DB)
+        val bootstrap = intent?.getStringExtra(EXTRA_BOOTSTRAP).orEmpty()
+
+        if (backup != null && pass != null && db != null) {
+            executor.execute {
+                try {
+                    Mobile.startNodeAndRelay(
+                        backup,
+                        pass,
+                        db,
+                        "/ip4/0.0.0.0/tcp/19777",
+                        "/ip4/0.0.0.0/tcp/19888",
+                        bootstrap
+                    )
+                    updateNotification("Node + Relay active (Keep-Awake • NAT)")
+                } catch (t: Throwable) {
+                    updateNotification("Node error: ${t.message}")
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        executor.execute {
+            try {
+                Mobile.stopNodeAndRelay()
+            } catch (_: Throwable) {
+            }
+        }
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    private fun stopNodeAndService() {
+        executor.execute {
+            try {
+                Mobile.stopNodeAndRelay()
+            } catch (_: Throwable) {
+            }
+            releaseWakeLock()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+        }
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "RosariaConnect Node & Relay",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Keeps the RosariaConnect full node and relay running in background"
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
+    }
+
+    private fun promoteToForeground(text: String) {
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("RosariaConnect Node + Relay")
+            .setContentText(text)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("RosariaConnect Node + Relay")
+            .setContentText(text)
+            .setOngoing(true)
+            .build()
+        nm.notify(NOTIF_ID, notif)
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RosariaConnect::NodeRelayWakeLock").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {
+        }
+    }
+}

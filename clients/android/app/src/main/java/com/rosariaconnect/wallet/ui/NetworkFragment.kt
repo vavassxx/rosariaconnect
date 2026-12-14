@@ -21,6 +21,7 @@ class NetworkFragment : Fragment() {
     private lateinit var repo: WalletRepository
     private lateinit var mineResultView: TextView
     private lateinit var nodeStatusView: TextView
+    private lateinit var embeddedNodeView: TextView
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         val ctx = requireContext()
@@ -95,6 +96,69 @@ class NetworkFragment : Fragment() {
         }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
         root.addView(rpcCard)
 
+        // Embedded Full Node + Messenger Relay (NAT + Keep-Awake)
+        val (embCard, embBox) = Theme.sectionCard(ctx, alt = true)
+        embBox.addView(Theme.heading(ctx, "Full Node + Relay (NAT & Keep-Awake)"))
+        embBox.addView(
+            Theme.caption(
+                ctx,
+                "Runs L1 P2P node (:19777) + E2EE relay (:19888) with UPnP/NAT-PMP & WakeLock.",
+                Theme.TextSecondary,
+                12f
+            ).apply { setPadding(0, 0, 0, ctx.dp(8)) }
+        )
+        val (bootTil, bootEdit) = Theme.inputField(ctx, "Bootstrap Multiaddr (optional)")
+        embBox.addView(bootTil)
+        embeddedNodeView = Theme.monoBadge(ctx, "Status: STOPPED").apply {
+            setOnClickListener {
+                val txt = text?.toString().orEmpty()
+                if (txt.contains("/p2p/")) Theme.copyToClipboard(ctx, "Node/Relay Info", txt)
+            }
+        }
+        embBox.addView(embeddedNodeView)
+
+        val startBtn = Theme.primaryButton(ctx, "Start Node + Relay") {
+            try {
+                repo.startNodeRelayService(bootEdit.text?.toString().orEmpty())
+                embeddedNodeView.text = "Starting Keep-Awake service..."
+                embeddedNodeView.postDelayed({ refreshEmbeddedStatus() }, 1200L)
+            } catch (e: Exception) {
+                Toast.makeText(ctx, e.message, Toast.LENGTH_LONG).show()
+            }
+        }
+        val stopBtn = Theme.secondaryButton(ctx, "Stop", Theme.Danger) {
+            repo.stopNodeRelayService()
+            embeddedNodeView.postDelayed({ refreshEmbeddedStatus() }, 400L)
+        }
+        embBox.addView(Theme.rowButtons(ctx, startBtn, stopBtn))
+        embBox.addView(Theme.secondaryButton(ctx, "Refresh Node+Relay Status", Theme.Primary) {
+            refreshEmbeddedStatus()
+        }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(6) })
+        root.addView(embCard)
+
+        refreshEmbeddedStatus()
         return scroll
+    }
+
+    private fun refreshEmbeddedStatus() {
+        repo.runAsync(
+            work = { repo.nodeRelayStatus() },
+            onSuccess = { st ->
+                if (!st.optBoolean("running", false)) {
+                    embeddedNodeView.text = "Status: STOPPED"
+                    return@runAsync
+                }
+                val p2p = st.optJSONArray("p2p_addrs")?.optString(0).orEmpty()
+                val relay = st.optJSONArray("relay_addrs")?.optString(0).orEmpty()
+                val peers = st.optInt("peers_count", 0)
+                val height = st.optLong("tip_height", 0L)
+                embeddedNodeView.text =
+                    "Status: RUNNING (Keep-Awake • NAT)\n" +
+                    "Tip: #$height • Peers: $peers\n" +
+                    "P2P: $p2p\n" +
+                    "Relay: $relay\n(tap to copy)"
+            },
+            onError = { embeddedNodeView.text = "Status error: ${it.message}" }
+        )
     }
 }

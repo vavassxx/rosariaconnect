@@ -50,6 +50,7 @@ type Config struct {
 	MaxPeers    int
 	BlockReward uint64
 	PoWFunc     pow.HashFunc
+	EnableNAT   bool
 }
 
 // Metrics reports node network, chain, and storage counters.
@@ -98,7 +99,11 @@ func NewNode(parentCtx context.Context, cfg Config, store *storage.Store, pool *
 		cfg.ListenAddrs = []string{"/ip4/127.0.0.1/tcp/0"}
 	}
 
-	h, err := libp2p.New(libp2p.ListenAddrStrings(cfg.ListenAddrs...))
+	opts := []libp2p.Option{libp2p.ListenAddrStrings(cfg.ListenAddrs...)}
+	if cfg.EnableNAT {
+		opts = append(opts, libp2p.NATPortMap(), libp2p.EnableHolePunching(), libp2p.EnableNATService())
+	}
+	h, err := libp2p.New(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("p2p: libp2p.New: %w", err)
 	}

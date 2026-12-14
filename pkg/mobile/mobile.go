@@ -8,11 +8,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/economics"
+	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/mempool"
 	"github.com/vavassxx/rosariaconnect/internal/messenger"
+	"github.com/vavassxx/rosariaconnect/internal/p2p"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -347,4 +352,141 @@ func FetchMessagesFromRelay(backupJSON []byte, passphrase, relayMaddr string) (s
 		return "", err
 	}
 	return string(b), nil
+}
+
+type nodeRelayHandle struct {
+	cancel context.CancelFunc
+	store  *storage.Store
+	p2p    *p2p.Node
+	relay  *messenger.Node
+}
+
+var (
+	nodeMu     sync.Mutex
+	activeNode *nodeRelayHandle
+)
+
+// StartNodeAndRelay starts a persistent L1 P2P full node and an E2EE messenger relay with NAT traversal.
+func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, listenRelay, bootstrapCSV string) (string, error) {
+	nodeMu.Lock()
+	defer nodeMu.Unlock()
+	if activeNode != nil {
+		return nodeRelayStatusLocked(), nil
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	priv, _, err := w.DeriveMessengerKey()
+	if err != nil {
+		return "", err
+	}
+	netID := w.Summary().NetworkID
+	st, err := storage.OpenNetwork(chainDBPath, netID)
+	if err != nil {
+		return "", err
+	}
+
+	powFn := pow.HashSHA256d
+	if netID == types.NetworkTestnet {
+		powFn = pow.HashArgon2id
+	}
+	if strings.TrimSpace(listenP2P) == "" {
+		listenP2P = "/ip4/0.0.0.0/tcp/19777"
+	}
+	if strings.TrimSpace(listenRelay) == "" {
+		listenRelay = "/ip4/0.0.0.0/tcp/19888"
+	}
+	var peers []string
+	for _, s := range strings.Split(bootstrapCSV, ",") {
+		if t := strings.TrimSpace(s); t != "" {
+			peers = append(peers, t)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pool := mempool.New(mempool.DefaultConfig())
+	p2pNode, err := p2p.NewNode(ctx, p2p.Config{
+		NetworkID:   netID,
+		ListenAddrs: []string{listenP2P},
+		Bootstrap:   peers,
+		BlockReward: ledger.RegtestBlockReward,
+		PoWFunc:     powFn,
+		EnableNAT:   true,
+	}, st, pool)
+	if err != nil {
+		cancel()
+		_ = st.Close()
+		return "", err
+	}
+
+	relayNode, err := messenger.NewNode(ctx, messenger.Config{
+		ListenAddrs: []string{listenRelay},
+		Identity:    priv,
+		EnableRelay: true,
+		EnableNAT:   true,
+	})
+	if err != nil {
+		_ = p2pNode.Close()
+		cancel()
+		_ = st.Close()
+		return "", err
+	}
+
+	activeNode = &nodeRelayHandle{
+		cancel: cancel,
+		store:  st,
+		p2p:    p2pNode,
+		relay:  relayNode,
+	}
+	return nodeRelayStatusLocked(), nil
+}
+
+// StopNodeAndRelay stops the active full node and messenger relay if running.
+func StopNodeAndRelay() error {
+	nodeMu.Lock()
+	h := activeNode
+	activeNode = nil
+	nodeMu.Unlock()
+	if h == nil {
+		return nil
+	}
+	h.cancel()
+	if h.relay != nil {
+		_ = h.relay.Close()
+	}
+	if h.p2p != nil {
+		_ = h.p2p.Close()
+	}
+	if h.store != nil {
+		_ = h.store.Close()
+	}
+	return nil
+}
+
+// NodeAndRelayStatusJSON returns the live status and reachable multiaddrs of the embedded node+relay.
+func NodeAndRelayStatusJSON() (string, error) {
+	nodeMu.Lock()
+	defer nodeMu.Unlock()
+	return nodeRelayStatusLocked(), nil
+}
+
+func nodeRelayStatusLocked() string {
+	if activeNode == nil {
+		b, _ := json.Marshal(map[string]any{"running": false})
+		return string(b)
+	}
+	m := activeNode.p2p.Metrics()
+	b, _ := json.Marshal(map[string]any{
+		"running":         true,
+		"p2p_addrs":       activeNode.p2p.Addrs(),
+		"relay_addrs":     activeNode.relay.Addrs(),
+		"peers_count":     m.PeersCount,
+		"tip_height":      m.TipHeight,
+		"utxo_count":      m.UTXOCount,
+		"mempool_size":    m.MempoolSize,
+		"blocks_received": m.BlocksReceived,
+		"txs_received":    m.TxsReceived,
+	})
+	return string(b)
 }

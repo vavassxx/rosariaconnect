@@ -58,6 +58,7 @@ type Config struct {
 	ListenAddrs []string
 	Identity    *secp256k1.PrivateKey
 	EnableRelay bool
+	EnableNAT   bool
 	MaxRelayTTL time.Duration
 	DefaultTTL  time.Duration
 }
@@ -95,7 +96,11 @@ func NewNode(parentCtx context.Context, cfg Config) (*Node, error) {
 		cfg.ListenAddrs = []string{"/ip4/127.0.0.1/tcp/0"}
 	}
 
-	h, err := libp2p.New(libp2p.ListenAddrStrings(cfg.ListenAddrs...))
+	opts := []libp2p.Option{libp2p.ListenAddrStrings(cfg.ListenAddrs...)}
+	if cfg.EnableNAT {
+		opts = append(opts, libp2p.NATPortMap(), libp2p.EnableHolePunching(), libp2p.EnableNATService())
+	}
+	h, err := libp2p.New(opts...)
 	if err != nil {
 		return nil, err
 	}

@@ -1,9 +1,12 @@
 package com.rosariaconnect.wallet.data
 
 import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import com.rosariaconnect.mobile.Mobile
+import com.rosariaconnect.wallet.service.NodeForegroundService
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -262,6 +265,30 @@ class WalletRepository(private val ctx: Context) {
     }
 
     fun exportBackupText(): String = walletFile.readText()
+
+    fun startNodeRelayService(bootstrap: String) {
+        val pass = requirePass()
+        val intent = Intent(ctx, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_START
+            putExtra(NodeForegroundService.EXTRA_BACKUP, walletFile.readBytes())
+            putExtra(NodeForegroundService.EXTRA_PASS, pass)
+            putExtra(NodeForegroundService.EXTRA_DB, chainDbFile().absolutePath)
+            putExtra(NodeForegroundService.EXTRA_BOOTSTRAP, bootstrap.trim())
+        }
+        ContextCompat.startForegroundService(ctx, intent)
+        addLog("Started Keep-Awake Node+Relay service")
+        notifications.post("Node + Relay Started", "Running with NAT traversal & WakeLock")
+    }
+
+    fun stopNodeRelayService() {
+        val intent = Intent(ctx, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_STOP
+        }
+        ctx.startService(intent)
+        addLog("Stopped Keep-Awake Node+Relay service")
+    }
+
+    fun nodeRelayStatus(): JSONObject = JSONObject(Mobile.nodeAndRelayStatusJSON())
 
     private fun requirePass(): String = sessionPassphrase ?: error("Wallet is locked")
 }
