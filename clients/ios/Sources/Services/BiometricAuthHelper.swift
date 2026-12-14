@@ -60,8 +60,8 @@ final class BiometricAuthHelper {
             ctx.localizedReason = "Unlock your RosariaConnect wallet"
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: account,
+                kSecAttrService as String: self.service,
+                kSecAttrAccount as String: self.account,
                 kSecReturnData as String: true,
                 kSecUseAuthenticationContext as String: ctx
             ]
