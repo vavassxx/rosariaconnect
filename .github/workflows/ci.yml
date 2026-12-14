@@ -112,7 +112,7 @@ jobs:
 
   build-ios:
     needs: test
-    runs-on: macos-latest
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
