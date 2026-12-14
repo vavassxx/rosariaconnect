@@ -1,0 +1,309 @@
+import Foundation
+import Mobile
+import UIKit
+
+/// Single ObservableObject mediating between SwiftUI views and the pure-Go Mobile XCFramework.
+final class WalletRepository: ObservableObject {
+    static let netDevnet: Int64 = 1
+    static let netRegtest: Int64 = 2
+
+    @Published var isUnlocked = false
+    @Published var summary: WalletSummary?
+    @Published var inbox: [ChatMessage] = []
+    @Published var logs: [String] = []
+    @Published var pendingLink: RosariaLink?
+    @Published var selectedTab: Int = 0
+    @Published var keepAwake = false {
+        didSet { UIApplication.shared.isIdleTimerDisabled = keepAwake }
+    }
+
+    @Published var rpcUrl: String {
+        didSet { UserDefaults.standard.set(rpcUrl.trimmingCharacters(in: .whitespaces), forKey: "rpc_url") }
+    }
+    @Published var rpcToken: String {
+        didSet { UserDefaults.standard.set(rpcToken.trimmingCharacters(in: .whitespaces), forKey: "rpc_token") }
+    }
+    @Published var relayMaddr: String {
+        didSet { UserDefaults.standard.set(relayMaddr.trimmingCharacters(in: .whitespaces), forKey: "relay_maddr") }
+    }
+    @Published var proMode: Bool {
+        didSet { UserDefaults.standard.set(proMode, forKey: "pro_mode") }
+    }
+    @Published var preferredNetworkId: Int64 {
+        didSet { UserDefaults.standard.set(preferredNetworkId, forKey: "network_id") }
+    }
+
+    let notifications = NotificationHelper()
+    let biometrics = BiometricAuthHelper()
+    private(set) var sessionPassphrase: String?
+
+    init() {
+        let d = UserDefaults.standard
+        self.rpcUrl = d.string(forKey: "rpc_url") ?? "http://127.0.0.1:19778"
+        self.rpcToken = d.string(forKey: "rpc_token") ?? ""
+        self.relayMaddr = d.string(forKey: "relay_maddr") ?? ""
+        self.proMode = d.bool(forKey: "pro_mode")
+        let nid = d.integer(forKey: "network_id")
+        self.preferredNetworkId = nid > 0 ? Int64(nid) : Self.netDevnet
+    }
+
+    private var docsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    var walletFile: URL { docsDir.appendingPathComponent("wallet.json") }
+
+    func chainDbFile() -> URL {
+        let tag = preferredNetworkId == Self.netDevnet ? "devnet" : "regtest"
+        return docsDir.appendingPathComponent("chain_\(tag).db")
+    }
+
+    func hasWallet() -> Bool {
+        FileManager.default.fileExists(atPath: walletFile.path)
+    }
+
+    func networkLabel() -> String {
+        (summary?.networkId ?? preferredNetworkId) == Self.netDevnet ? "DEVNET" : "REGTEST"
+    }
+
+    func addLog(_ msg: String) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        let line = "[\(fmt.string(from: Date()))] \(msg)"
+        DispatchQueue.main.async {
+            if self.logs.count >= 50 { self.logs.removeFirst() }
+            self.logs.append(line)
+        }
+    }
+
+    private func callGo<T>(_ block: (NSErrorPointer) -> T?) throws -> T {
+        var err: NSError?
+        let val = block(&err)
+        if let err { throw err }
+        guard let val else {
+            throw NSError(domain: "Rosaria", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty response"])
+        }
+        return val
+    }
+
+    func generateSeed() throws -> String {
+        try callGo { MobileNewSeed($0) }
+    }
+
+    func createOrRestoreWallet(seedHex: String, pass: String, netId: Int64) throws {
+        let backup = try callGo { MobileCreateEncryptedWallet(seedHex.trimmingCharacters(in: .whitespacesAndNewlines), pass, netId, $0) }
+        try backup.write(to: walletFile, options: .atomic)
+        DispatchQueue.main.async {
+            self.preferredNetworkId = netId
+        }
+        try unlock(pass: pass)
+    }
+
+    func unlock(pass: String) throws {
+        let backup = try Data(contentsOf: walletFile)
+        let sumStr = try callGo { MobileSummaryJSON(backup, pass, $0) }
+        let addr = try callGo { MobilePrimaryAddress(backup, pass, $0) }
+        let mPub = try callGo { MobileMessengerPubKey(backup, pass, $0) }
+        let dict = (try? JSONSerialization.jsonObject(with: Data(sumStr.utf8)) as? [String: Any]) ?? [:]
+        let netId = (dict["network_id"] as? NSNumber)?.int64Value ?? preferredNetworkId
+        let sum = WalletSummary(
+            address: addr,
+            messengerPub: mPub,
+            networkId: netId,
+            balance: (dict["balance"] as? NSNumber)?.int64Value ?? 0,
+            utxoCount: (dict["utxo_count"] as? NSNumber)?.intValue ?? 0
+        )
+        sessionPassphrase = pass
+        DispatchQueue.main.async {
+            self.preferredNetworkId = netId
+            self.summary = sum
+            self.isUnlocked = true
+        }
+    }
+
+    func lock() {
+        sessionPassphrase = nil
+        keepAwake = false
+        var err: NSError?
+        MobileStopNodeAndRelay(&err)
+        isUnlocked = false
+        summary = nil
+    }
+
+    func syncLocal() throws {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let prevBal = summary?.balance ?? 0
+        let sumStr = try callGo { MobileSyncSummaryJSON(backup, pass, chainDbFile().path, $0) }
+        let addr = try callGo { MobilePrimaryAddress(backup, pass, $0) }
+        let mPub = try callGo { MobileMessengerPubKey(backup, pass, $0) }
+        let dict = (try? JSONSerialization.jsonObject(with: Data(sumStr.utf8)) as? [String: Any]) ?? [:]
+        let bal = (dict["balance"] as? NSNumber)?.int64Value ?? 0
+        let sum = WalletSummary(
+            address: addr,
+            messengerPub: mPub,
+            networkId: (dict["network_id"] as? NSNumber)?.int64Value ?? preferredNetworkId,
+            balance: bal,
+            utxoCount: (dict["utxo_count"] as? NSNumber)?.intValue ?? 0
+        )
+        DispatchQueue.main.async { self.summary = sum }
+        addLog("Synced local DB: balance=\(bal)")
+        if bal > prevBal {
+            notifications.post(title: "Balance Updated", body: "+\(bal - prevBal) base units received")
+        }
+    }
+
+    func sendTransfer(toPubHex: String, amountBase: Int64, feeBase: Int64, broadcast: Bool) throws -> String {
+        let pass = try requirePass()
+        var vErr: NSError?
+        MobileValidateAddress(toPubHex.trimmingCharacters(in: .whitespaces), &vErr)
+        if let vErr { throw vErr }
+        let backup = try Data(contentsOf: walletFile)
+        let txHex = try callGo { MobileCreateTransferHex(backup, pass, toPubHex.trimmingCharacters(in: .whitespaces), amountBase, feeBase, chainDbFile().path, $0) }
+        if broadcast && !rpcUrl.isEmpty {
+            let txid = try callGo { MobileRemoteSubmitTx(rpcUrl, rpcToken, txHex, $0) }
+            addLog("Broadcast TRANSFER txid=\(txid)")
+            notifications.post(title: "Transfer Sent", body: "TXID: \(txid.prefix(14))...")
+            return "Broadcast TXID:\n\(txid)"
+        }
+        addLog("Signed TRANSFER tx (\(txHex.count / 2) bytes)")
+        return "Signed TX:\n\(txHex.prefix(64))..."
+    }
+
+    func burnCoins(amountBase: Int64, feeBase: Int64, memo: String, broadcast: Bool) throws -> String {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let txHex = try callGo { MobileCreateBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().path, $0) }
+        if broadcast && !rpcUrl.isEmpty {
+            let txid = try callGo { MobileRemoteSubmitTx(rpcUrl, rpcToken, txHex, $0) }
+            addLog("Broadcast BURN txid=\(txid)")
+            return "Burn TXID:\n\(txid)"
+        }
+        return "Signed Burn TX:\n\(txHex.prefix(64))..."
+    }
+
+    func mineBlock() throws -> String {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let resStr = try callGo { MobileMineNextBlock(backup, pass, chainDbFile().path, $0) }
+        let dict = (try? JSONSerialization.jsonObject(with: Data(resStr.utf8)) as? [String: Any]) ?? [:]
+        let h = (dict["height"] as? NSNumber)?.int64Value ?? 0
+        let ms = (dict["elapsed_ms"] as? NSNumber)?.int64Value ?? 0
+        let bal = (dict["balance"] as? NSNumber)?.int64Value ?? (summary?.balance ?? 0)
+        let hash = dict["hash"] as? String ?? ""
+        DispatchQueue.main.async {
+            if let cur = self.summary {
+                self.summary = WalletSummary(address: cur.address, messengerPub: cur.messengerPub, networkId: cur.networkId, balance: bal, utxoCount: cur.utxoCount)
+            }
+        }
+        addLog("Mined block #\(h) (\(ms) ms)")
+        notifications.post(title: "Block Mined #\(h)", body: "Solved in \(ms) ms")
+        return "Block #\(h) mined in \(ms)ms\nHash: \(hash.prefix(16))...\nBalance: \(Theme.formatRsria(bal))"
+    }
+
+    func remoteNodeInfo() throws -> String {
+        let resStr = try callGo { MobileRemoteNetworkInfoJSON(rpcUrl, rpcToken, $0) }
+        let dict = (try? JSONSerialization.jsonObject(with: Data(resStr.utf8)) as? [String: Any]) ?? [:]
+        return "Network ID: \(dict["network_id"] ?? 0)\nTip Height: \(dict["tip_height"] ?? 0)\nAPI Version: \(dict["api_version"] ?? "")"
+    }
+
+    func startNodeRelay(bootstrap: String) throws -> String {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let resStr = try callGo {
+            MobileStartNodeAndRelay(backup, pass, chainDbFile().path, "/ip4/0.0.0.0/tcp/19777", "/ip4/0.0.0.0/tcp/19888", bootstrap, $0)
+        }
+        DispatchQueue.main.async { self.keepAwake = true }
+        addLog("Started Keep-Awake Node + Relay")
+        return resStr
+    }
+
+    func stopNodeRelay() {
+        var err: NSError?
+        MobileStopNodeAndRelay(&err)
+        DispatchQueue.main.async { self.keepAwake = false }
+        addLog("Stopped Node + Relay")
+    }
+
+    func nodeRelayStatus() throws -> String {
+        try callGo { MobileNodeAndRelayStatusJSON($0) }
+    }
+
+    func sendChat(toPubHex: String, text: String) throws -> String {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let msgId = try callGo { MobileSendEncryptedViaRelay(backup, pass, relayMaddr, toPubHex.trimmingCharacters(in: .whitespaces), text, $0) }
+        addLog("Sent E2EE msg \(msgId)")
+        return msgId
+    }
+
+    func fetchChat() throws {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let arrStr = try callGo { MobileFetchMessagesFromRelay(backup, pass, relayMaddr, $0) }
+        let arr = (try? JSONSerialization.jsonObject(with: Data(arrStr.utf8)) as? [[String: Any]]) ?? []
+        let msgs = arr.map {
+            ChatMessage(
+                id: $0["msg_id"] as? String ?? UUID().uuidString,
+                senderPub: $0["sender_pub"] as? String ?? "",
+                text: $0["text"] as? String ?? "",
+                receivedAt: ($0["received_at"] as? NSNumber)?.int64Value ?? 0
+            )
+        }
+        DispatchQueue.main.async { self.inbox = msgs }
+        addLog("Fetched \(msgs.count) E2EE messages")
+        if !msgs.isEmpty {
+            notifications.post(title: "New E2EE Messages", body: "Received \(msgs.count) message(s)")
+        }
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "rosaria" else { return }
+        guard let str = try? callGo({ MobileParseRosariaURIJSON(url.absoluteString, $0) }),
+              let dict = try? JSONSerialization.jsonObject(with: Data(str.utf8)) as? [String: Any] else {
+            return
+        }
+        let link = RosariaLink(
+            action: dict["action"] as? String ?? "",
+            name: dict["name"] as? String ?? "",
+            rpc: dict["rpc"] as? String ?? "",
+            relay: dict["relay"] as? String ?? "",
+            to: dict["to"] as? String ?? "",
+            amount: dict["amount"] as? String ?? "",
+            fee: (dict["fee"] as? NSNumber)?.int64Value ?? 0,
+            text: dict["text"] as? String ?? "",
+            challenge: dict["challenge"] as? String ?? ""
+        )
+        DispatchQueue.main.async {
+            if link.action == "connect" {
+                if !link.rpc.isEmpty { self.rpcUrl = link.rpc }
+                if !link.relay.isEmpty { self.relayMaddr = link.relay }
+                self.selectedTab = 2
+                self.notifications.post(title: "Service Connected", body: link.name.isEmpty ? "Service linked" : link.name)
+            } else if link.action == "pay" {
+                self.pendingLink = link
+                self.selectedTab = 0
+            } else if link.action == "chat" {
+                if !link.relay.isEmpty { self.relayMaddr = link.relay }
+                self.pendingLink = link
+                self.selectedTab = 1
+            } else if link.action == "sign", self.isUnlocked, let pass = self.sessionPassphrase,
+                      let backup = try? Data(contentsOf: self.walletFile),
+                      let sig = try? self.callGo({ MobileSignChallengeJSON(backup, pass, link.challenge, $0) }) {
+                Theme.copy(sig)
+                self.notifications.post(title: "Challenge Signed", body: "Signature copied to clipboard")
+            }
+        }
+    }
+
+    func exportBackupText() -> String {
+        (try? String(contentsOf: walletFile, encoding: .utf8)) ?? ""
+    }
+
+    private func requirePass() throws -> String {
+        guard let p = sessionPassphrase else {
+            throw NSError(domain: "Rosaria", code: 401, userInfo: [NSLocalizedDescriptionKey: "Wallet is locked"])
+        }
+        return p
+    }
+}
