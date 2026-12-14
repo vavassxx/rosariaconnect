@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
-	"github.com/vavassxx/rosariaconnect/internal/ledger"
+	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
@@ -146,6 +146,7 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 	}
 
 	minerPub := w.PrimaryAddress()
+	subsidy := economics.BlockSubsidy(netID, nextH)
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextH)
 	cb := types.Tx{
@@ -153,7 +154,7 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 		NetworkID: netID,
 		Type:      types.TxTypeCoinbase,
 		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: minerPub[:]}},
+		Outputs:   []types.TxOutput{{Value: subsidy, RecipientPubKey: minerPub[:]}},
 	}
 
 	txs := []types.Tx{cb}
@@ -180,7 +181,7 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 	}
 	elapsedMs := time.Since(start).Milliseconds()
 
-	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
+	if err := st.ApplyBlock(&blk, subsidy); err != nil {
 		return "", err
 	}
 	if err := w.Sync(st, nil); err != nil {

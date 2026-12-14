@@ -35,10 +35,11 @@ var (
 	ErrNotFound          = errors.New("storage: not found")
 )
 
-// Options configures consensus PoW, DAA, and bounded storage on Store.
+// Options configures consensus PoW, DAA, emission subsidy, and bounded storage on Store.
 type Options struct {
 	PoWFunc          pow.HashFunc
 	DAAParams        *daa.Params
+	SubsidyFn        func(height uint64) uint64
 	KeepRecentBlocks uint64 // 0 = archive mode (keep all block bodies)
 }
 
@@ -49,6 +50,7 @@ type Store struct {
 	networkID        uint32
 	powFn            pow.HashFunc
 	daaParams        *daa.Params
+	subsidyFn        func(height uint64) uint64
 	keepRecentBlocks uint64
 	tipHeight        uint64
 	tipHash          types.Hash
@@ -94,6 +96,7 @@ func OpenWithOptions(dbPath string, networkID uint32, genesis types.Block, genes
 		networkID:        networkID,
 		powFn:            powFn,
 		daaParams:        opts.DAAParams,
+		subsidyFn:        opts.SubsidyFn,
 		keepRecentBlocks: opts.KeepRecentBlocks,
 		tipWork:          new(big.Int),
 		utxo:             ledger.NewUTXOSet(),
@@ -212,6 +215,9 @@ func (s *Store) ApplyBlock(blk *types.Block, blockReward uint64) error {
 		if err := s.validateDAA(blk); err != nil {
 			return err
 		}
+	}
+	if s.subsidyFn != nil {
+		blockReward = s.subsidyFn(blk.Header.Height)
 	}
 
 	newWork := new(big.Int).Add(prevWork, work)

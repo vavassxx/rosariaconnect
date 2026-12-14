@@ -19,6 +19,7 @@ import (
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/vavassxx/rosariaconnect/internal/api"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
 	"github.com/vavassxx/rosariaconnect/internal/p2p"
@@ -237,7 +238,8 @@ func cmdMine(args []string) error {
 
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextHeight)
-	reward, carry := bits.Add64(ledger.RegtestBlockReward, totalFees, 0)
+	subsidy := economics.BlockSubsidy(netID, nextHeight)
+	reward, carry := bits.Add64(subsidy, totalFees, 0)
 	if carry != 0 {
 		return errors.New("reward overflow")
 	}
@@ -271,7 +273,7 @@ func cmdMine(args []string) error {
 		return err
 	}
 
-	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
+	if err := st.ApplyBlock(&blk, subsidy); err != nil {
 		return err
 	}
 	blkHash := blk.Header.Hash()
@@ -302,13 +304,13 @@ func cmdApplyBlock(args []string) error {
 		return fmt.Errorf("unmarshal block: %w", err)
 	}
 
-	st, _, _, err := openStore(*dbPath, *devnet, 0)
+	st, netID, _, err := openStore(*dbPath, *devnet, 0)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
+	if err := st.ApplyBlock(&blk, economics.BlockSubsidy(netID, blk.Header.Height)); err != nil {
 		return err
 	}
 	blkHash := blk.Header.Hash()

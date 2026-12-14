@@ -3,6 +3,7 @@ package storage
 import (
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/daa"
+	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -52,6 +53,7 @@ func OpenNetworkWithPruning(dbPath string, networkID uint32, keepRecent uint64) 
 	opts := Options{
 		PoWFunc:          pow.HashSHA256d,
 		KeepRecentBlocks: keepRecent,
+		SubsidyFn:        func(h uint64) uint64 { return economics.BlockSubsidy(networkID, h) },
 	}
 	if networkID == types.NetworkTestnet {
 		p := daa.DevnetParams()
