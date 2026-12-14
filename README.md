@@ -30,9 +30,10 @@
 git clone https://github.com/vavassxx/rosariaconnect.git
 cd rosariaconnect
 
-# Сборка демона узла и кошелька
+# Сборка демона узла, CLI-кошелька и TUI-клиента
 go build -o ./bin/rosariad ./cmd/rosariad
 go build -o ./bin/rosaria-wallet ./cmd/rosaria-wallet
+go build -o ./bin/rosaria-tui ./cmd/rosaria-tui
 
 # Запуск полного набора тестов с race detector
 go test -race ./...
@@ -46,6 +47,7 @@ go test -race ./...
 |---|---|
 | [cmd/rosariad](cmd/rosariad) | Узел сети, майнер, P2P-демон, Core API (`v1`) и `/metrics` |
 | [cmd/rosaria-wallet](cmd/rosaria-wallet) | CLI-кошелёк и E2EE-мессенджер (`chat-relay`, `chat-send`, `chat-fetch`, `chat-settle`) |
+| [cmd/rosaria-tui](cmd/rosaria-tui) | Интерактивный TUI-клиент с фоновым демоном и уведомлениями для Linux / macOS |
 | [clients/android](clients/android) | Android-приложение (Kotlin + AAR из [pkg/mobile](pkg/mobile)) |
 | [internal/types](internal/types), [internal/codec](internal/codec) | Базовые типы, Merkle-дерево, канонический Protobuf wire-профиль |
 | [internal/crypto](internal/crypto), [internal/pow](internal/pow), [internal/daa](internal/daa) | Schnorr-подписи, Argon2id/SHA256d PoW, LWMA-120 DAA |

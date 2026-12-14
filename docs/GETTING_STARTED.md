@@ -76,6 +76,26 @@ go build -o ./bin/rosaria-wallet ./cmd/rosaria-wallet
   # 2. Сборка APK
   cd clients/android && ./gradlew assembleDebug
   ```
+- В приложении доступны: создание/восстановление кошелька, просмотр адреса и баланса, переводы и сжигание, подключение к сети `devnet`/`regtest`, системные/внутренние уведомления и встроенный управляемый CPU-майнер (с лимитом потоков и термопаузой).
+
+### Вариант C: Интерактивный TUI-клиент с фоновым демоном (`rosaria-tui`, Linux / macOS)
+
+```bash
+go build -o ./bin/rosaria-tui ./cmd/rosaria-tui
+./bin/rosaria-tui
+```
+
+- При запуске автоматически поднимает отвязанный фоновый процесс (`--daemon`, переживает закрытие терминала), синхронизирует цепь/чат, поддерживает фоновый майнинг и отправляет системные уведомления (`notify-send` на Linux, `osascript` на macOS) + центр уведомлений внутри TUI.
+- Клавиша `q` отключает интерфейс, оставляя фоновый сервис работать; для полной остановки используйте `Stop BG Daemon` в настройках или `./bin/rosaria-tui --stop`.
+
+- Готовый Debug APK собирается в GitHub Actions CI (артефакт джобы `build-android`) либо локально через `gomobile` + Gradle:
+  ```bash
+  # 1. Сборка Go-библиотеки (.aar) для Android
+  gomobile bind -target=android -androidapi=26 -o ./clients/android/app/libs/rosaria.aar ./pkg/mobile
+
+  # 2. Сборка APK
+  cd clients/android && ./gradlew assembleDebug
+  ```
 - В приложении доступны: создание/восстановление кошелька, просмотр адреса и баланса, переводы и сжигание, подключение к сети `devnet`/`regtest` и встроенный управляемый CPU-майнер (с лимитом потоков и термопаузой).
 
 ---

@@ -47,6 +47,7 @@ class WalletRepository(private val ctx: Context) {
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val logLines = ArrayDeque<String>(60)
+    val notifications = NotificationHelper(ctx)
 
     var sessionPassphrase: String? = null
         private set
@@ -170,8 +171,12 @@ class WalletRepository(private val ctx: Context) {
             balance = raw.optLong("balance", 0L),
             utxoCount = raw.optInt("utxo_count", 0)
         )
+        val prevBalance = cachedSummary?.balance ?: 0L
         cachedSummary = sum
         addLog("Synced local DB: balance=${sum.balance}, utxos=${sum.utxoCount}")
+        if (sum.balance > prevBalance) {
+            notifications.post("Balance Updated", "New balance: ${sum.balance - prevBalance} base units received")
+        }
         return sum
     }
 
@@ -185,6 +190,7 @@ class WalletRepository(private val ctx: Context) {
         if (broadcast && rpcUrl.isNotBlank()) {
             txid = Mobile.remoteSubmitTx(rpcUrl, rpcToken, txHex)
             addLog("Broadcast TRANSFER txid=$txid")
+            notifications.post("Transfer Sent", "TXID: ${txid.take(14)}...")
         } else {
             addLog("Built TRANSFER tx (${txHex.length / 2} bytes)")
         }
@@ -210,7 +216,10 @@ class WalletRepository(private val ctx: Context) {
         val pass = requirePass()
         val res = JSONObject(Mobile.mineNextBlock(walletFile.readBytes(), pass, chainDbFile().absolutePath))
         cachedSummary = cachedSummary?.copy(balance = res.optLong("balance", cachedSummary?.balance ?: 0L))
-        addLog("Mined block #${res.optLong("height")} (${res.optLong("elapsed_ms")} ms)")
+        val h = res.optLong("height")
+        val ms = res.optLong("elapsed_ms")
+        addLog("Mined block #$h ($ms ms)")
+        notifications.post("Block Mined #$h", "Solved in ${ms}ms")
         return res
     }
 
@@ -246,6 +255,9 @@ class WalletRepository(private val ctx: Context) {
             )
         }
         addLog("Fetched ${out.size} E2EE messages")
+        if (out.isNotEmpty()) {
+            notifications.post("New E2EE Messages", "Received ${out.size} encrypted message(s)")
+        }
         return out
     }
 

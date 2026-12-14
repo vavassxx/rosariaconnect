@@ -46,7 +46,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build rosariad and rosaria-wallet
+      - name: Build rosariad, rosaria-wallet, and rosaria-tui
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
@@ -55,6 +55,7 @@ jobs:
           mkdir -p dist
           go build -trimpath -o "dist/rosariad-${GOOS}-${GOARCH}" ./cmd/rosariad
           go build -trimpath -o "dist/rosaria-wallet-${GOOS}-${GOARCH}" ./cmd/rosaria-wallet
+          go build -trimpath -o "dist/rosaria-tui-${GOOS}-${GOARCH}" ./cmd/rosaria-tui
       - uses: actions/upload-artifact@v4
         with:
           name: rosariaconnect-${{ matrix.goos }}-${{ matrix.goarch }}

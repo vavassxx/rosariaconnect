@@ -58,6 +58,23 @@ class SettingsFragment : Fragment() {
         secBox.addView(Theme.rowButtons(ctx, exportBtn, lockBtn))
         root.addView(secCard)
 
+        val (notifCard, notifBox) = Theme.sectionCard(ctx)
+        val unread = repo.notifications.unreadCount()
+        notifBox.addView(Theme.heading(ctx, "Notifications ($unread unread)"))
+        val notifList = repo.notifications.list()
+        val notifText = if (notifList.isEmpty()) {
+            "No notifications yet."
+        } else {
+            notifList.take(8).joinToString("\n") { "[${it.time}] ${it.title}: ${it.body}" }
+        }
+        val notifView = Theme.monoBadge(ctx, notifText)
+        notifBox.addView(notifView)
+        notifBox.addView(Theme.secondaryButton(ctx, "Mark All Read", Theme.Primary) {
+            repo.notifications.markAllRead()
+            notifView.text = notifList.take(8).joinToString("\n") { "[${it.time}] ${it.title}: ${it.body}" }.ifEmpty { "No notifications yet." }
+        }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(8) })
+        root.addView(notifCard)
+
         val (logCard, logBox) = Theme.sectionCard(ctx)
         logBox.addView(Theme.heading(ctx, "Diagnostics Log"))
         logView = Theme.monoBadge(ctx, repo.getLogs())
