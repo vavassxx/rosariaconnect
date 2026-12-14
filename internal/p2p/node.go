@@ -51,6 +51,7 @@ type Config struct {
 	BlockReward uint64
 	PoWFunc     pow.HashFunc
 	EnableNAT   bool
+	EnableMDNS  bool
 }
 
 // Metrics reports node network, chain, and storage counters.
@@ -135,6 +136,10 @@ func NewNode(parentCtx context.Context, cfg Config, store *storage.Store, pool *
 			go n.syncWithPeer(pid)
 		},
 	})
+
+	if cfg.EnableMDNS {
+		n.startLANDiscovery()
+	}
 
 	for _, addrStr := range cfg.Bootstrap {
 		if err := n.ConnectAddr(ctx, addrStr); err != nil {

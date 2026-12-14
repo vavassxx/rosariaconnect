@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -457,8 +458,20 @@ func cmdNode(args []string) error {
 	rpcWrite := fs.Bool("rpc-write", true, "allow SubmitTransaction via Core API")
 	pruneKeep := fs.Uint64("prune-keep", 0, "keep only N recent block bodies (0 = archive mode)")
 	devnet := fs.Bool("devnet", false, "run with devnet (testnet + Argon2id + DAA)")
+	lan := fs.Bool("lan", false, "bind Core API on 0.0.0.0 for LAN (192.168.x.x) and enable mDNS auto-discovery")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *lan && *rpcAddr == "127.0.0.1:19778" {
+		*rpcAddr = "0.0.0.0:19778"
+	}
+	if *lan && *rpcToken == "" && *rpcAddr != "" {
+		var tok [16]byte
+		if _, err := rand.Read(tok[:]); err != nil {
+			return err
+		}
+		*rpcToken = hex.EncodeToString(tok[:])
 	}
 
 	st, netID, powFn, err := openStore(*dbPath, *devnet, *pruneKeep)
@@ -486,6 +499,7 @@ func cmdNode(args []string) error {
 		Bootstrap:   peers,
 		BlockReward: ledger.RegtestBlockReward,
 		PoWFunc:     powFn,
+		EnableMDNS:  true,
 	}, st, pool)
 	if err != nil {
 		return err
@@ -510,12 +524,23 @@ func cmdNode(args []string) error {
 		boundRPC = apiSrv.Addr()
 	}
 
-	if err := printJSON(map[string]any{
+	var lanAddrs []string
+	for _, a := range node.Addrs() {
+		if strings.Contains(a, "/ip4/192.168.") || strings.Contains(a, "/ip4/10.") || strings.Contains(a, "/ip4/172.") {
+			lanAddrs = append(lanAddrs, a)
+		}
+	}
+	out := map[string]any{
 		"network_id": netID,
 		"addrs":      node.Addrs(),
+		"lan_addrs":  lanAddrs,
 		"rpc_addr":   boundRPC,
 		"metrics":    node.Metrics(),
-	}); err != nil {
+	}
+	if *lan && *rpcToken != "" {
+		out["rpc_token"] = *rpcToken
+	}
+	if err := printJSON(out); err != nil {
 		return err
 	}
 

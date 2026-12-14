@@ -413,6 +413,7 @@ func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, li
 		BlockReward: ledger.RegtestBlockReward,
 		PoWFunc:     powFn,
 		EnableNAT:   true,
+		EnableMDNS:  true,
 	}, st, pool)
 	if err != nil {
 		cancel()
