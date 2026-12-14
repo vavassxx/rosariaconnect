@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/big"
+	"sync/atomic"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -78,19 +80,36 @@ func BlockWork(bits uint32) (*big.Int, error) {
 	return new(big.Int).Div(two256, denom), nil
 }
 
+var (
+	powHashesTotal         atomic.Uint64
+	powHashDurationNsTotal atomic.Uint64
+)
+
+// TelemetrySnapshot returns cumulative PoW hash count and total hashing duration in nanoseconds.
+func TelemetrySnapshot() (hashes uint64, durationNs uint64) {
+	return powHashesTotal.Load(), powHashDurationNsTotal.Load()
+}
+
 // HashSHA256d computes double-SHA256 over the canonical block header bytes (regtest placeholder).
 func HashSHA256d(h *types.BlockHeader) [32]byte {
+	start := time.Now()
 	raw := h.MarshalCanonical()
 	first := sha256.Sum256(raw)
-	return sha256.Sum256(first[:])
+	out := sha256.Sum256(first[:])
+	powHashesTotal.Add(1)
+	powHashDurationNsTotal.Add(uint64(time.Since(start).Nanoseconds()))
+	return out
 }
 
 // HashArgon2idParams computes a domain-separated Argon2id PoW digest for h.
 func HashArgon2idParams(h *types.BlockHeader, timeCost, memKiB uint32, threads uint8) [32]byte {
+	start := time.Now()
 	salt := []byte(crypto.DomainTag(h.NetworkID, h.Version, "pow-argon2id"))
 	key := argon2.IDKey(h.MarshalCanonical(), salt, timeCost, memKiB, threads, 32)
 	var out [32]byte
 	copy(out[:], key)
+	powHashesTotal.Add(1)
+	powHashDurationNsTotal.Add(uint64(time.Since(start).Nanoseconds()))
 	return out
 }
 

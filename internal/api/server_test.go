@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -128,5 +129,24 @@ func TestCoreAPIRPCAuthAndWebSocket(t *testing.T) {
 	var ev Event
 	if err := json.Unmarshal(msg, &ev); err != nil || ev.Type != "block" {
 		t.Fatalf("unexpected ws event: %s (err=%v)", msg, err)
+	}
+
+	// Prometheus /metrics endpoint exports chain and PoW telemetry.
+	mReq, _ := http.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer dev-secret")
+	mResp, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status=%d", mResp.StatusCode)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	mText := string(mBody)
+	for _, want := range []string{"rosaria_chain_height ", "rosaria_utxo_count ", "rosaria_pow_hashes_total ", "rosaria_pow_hash_duration_seconds_total "} {
+		if !strings.Contains(mText, want) {
+			t.Fatalf("/metrics missing %q in:\n%s", want, mText)
+		}
 	}
 }

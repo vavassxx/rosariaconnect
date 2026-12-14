@@ -97,9 +97,10 @@
   - Критерий готовности: fuzz-тесты и аудит зависимостей проходят без критических замечаний.
   - Итоги: добавлены fuzz-таргеты `FuzzTxUnmarshalCanonical`, `FuzzBlockUnmarshalCanonical`, `FuzzServicePayloads` (`internal/types`), `FuzzReadFrameAndDecodeBatch` (`internal/p2p`), `FuzzEnvelopeDecrypt` (`internal/messenger`); исправлена уязвимость OOM-DoS в `decodeBlocksBatch` (валидация `count` относительно размера буфера); проверены лицензии всех 90 скомпилированных Go-модулей (MIT/BSD/Apache-2.0/ISC/MPL-2.0/GPL-3.0) без конфликтов с GPL-3.0 (зафиксировано в `DECISIONS.md`).
 
-- [ ] **S19 — Testnet-инструментарий и автоматизированный хаос-стенд**
+- [x] **S19 — Testnet-инструментарий и автоматизированный хаос-стенд**
   - Цель: подготовить конфиги запуска testnet-узлов, экспорт телеметрии/метрик энергопотребления и многоузловой хаос-стенд в Go (partition сети, длительные форки, спам mempool/P2P, восстановление после сбоев).
   - Критерий готовности: хаос-стенд подтверждает устойчивость devnet/testnet без расхождения состояния.
+  - Итоги: добавлены пресеты и скрипт запуска локального 3-узлового devnet (`deploy/testnet/`), Prometheus-эндпоинт `/metrics` с телеметрией цепи, сети, памяти и CPU-времени PoW (`internal/api`, `internal/pow`), а также многоузловой хаос-стенд (`internal/p2p/chaos_test.go`: `TestChaosPartitionAndLongForkReorg`, `TestChaosSpamMempoolAndP2P`, `TestChaosNodeCrashAndRecovery`).
 
 ### Операционные вехи владельца (вне кодовых этапов)
 - Полевой публичный прогон testnet с независимыми операторами и сбором реальных данных по hashrate и энергопотреблению.

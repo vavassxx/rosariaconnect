@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
 	"github.com/vavassxx/rosariaconnect/internal/p2p"
+	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/weight"
@@ -67,13 +69,14 @@ type Event struct {
 
 // Server serves Core API methods without exposing wallet private keys.
 type Server struct {
-	cfg      Config
-	store    *storage.Store
-	pool     *mempool.Pool
-	node     *p2p.Node
-	srv      *http.Server
-	ln       net.Listener
-	upgrader websocket.Upgrader
+	cfg       Config
+	store     *storage.Store
+	pool      *mempool.Pool
+	node      *p2p.Node
+	srv       *http.Server
+	ln        net.Listener
+	upgrader  websocket.Upgrader
+	startedAt time.Time
 
 	subMu sync.Mutex
 	subs  map[*websocket.Conn]string // conn -> topic ("blocks", "services", or "all")
@@ -88,11 +91,12 @@ func NewServer(cfg Config, store *storage.Store, pool *mempool.Pool, node *p2p.N
 		return nil, errors.New("api: non-loopback listen address requires AuthToken")
 	}
 	s := &Server{
-		cfg:   cfg,
-		store: store,
-		pool:  pool,
-		node:  node,
-		subs:  make(map[*websocket.Conn]string),
+		cfg:       cfg,
+		store:     store,
+		pool:      pool,
+		node:      node,
+		startedAt: time.Now(),
+		subs:      make(map[*websocket.Conn]string),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
@@ -101,6 +105,7 @@ func NewServer(cfg Config, store *storage.Store, pool *mempool.Pool, node *p2p.N
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/rpc", s.authMiddleware(s.handleRPC))
 	mux.HandleFunc("/v1/ws", s.authMiddleware(s.handleWS))
+	mux.HandleFunc("/metrics", s.authMiddleware(s.handleMetrics))
 	s.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -525,6 +530,51 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 	default:
 		return nil, &RPCError{Code: -32601, Message: "method not found"}
 	}
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tipH, _ := s.store.Tip()
+	var bits uint32
+	if blk, err := s.store.GetBlockByHeight(tipH); err == nil {
+		bits = blk.Header.Bits
+	}
+	utxoCount := s.store.UTXOCount()
+	var mempoolSize int
+	if s.pool != nil {
+		mempoolSize = s.pool.Len()
+	}
+	var peersCount, bannedPeers int
+	var blocksRx, txsRx uint64
+	if s.node != nil {
+		m := s.node.Metrics()
+		peersCount = m.PeersCount
+		bannedPeers = m.BannedPeers
+		blocksRx = m.BlocksReceived
+		txsRx = m.TxsReceived
+	}
+	powHashes, powDurNs := pow.TelemetrySnapshot()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	uptime := time.Since(s.startedAt)
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "# HELP rosaria_chain_height Current tip block height\n# TYPE rosaria_chain_height gauge\nrosaria_chain_height %d\n", tipH)
+	fmt.Fprintf(w, "# HELP rosaria_chain_bits Current tip compact difficulty target\n# TYPE rosaria_chain_bits gauge\nrosaria_chain_bits %d\n", bits)
+	fmt.Fprintf(w, "# HELP rosaria_utxo_count Current unspent transaction outputs\n# TYPE rosaria_utxo_count gauge\nrosaria_utxo_count %d\n", utxoCount)
+	fmt.Fprintf(w, "# HELP rosaria_mempool_size Current transactions in mempool\n# TYPE rosaria_mempool_size gauge\nrosaria_mempool_size %d\n", mempoolSize)
+	fmt.Fprintf(w, "# HELP rosaria_p2p_peers Connected libp2p peers\n# TYPE rosaria_p2p_peers gauge\nrosaria_p2p_peers %d\n", peersCount)
+	fmt.Fprintf(w, "# HELP rosaria_p2p_banned_peers Currently banned peers\n# TYPE rosaria_p2p_banned_peers gauge\nrosaria_p2p_banned_peers %d\n", bannedPeers)
+	fmt.Fprintf(w, "# HELP rosaria_p2p_blocks_received_total Total blocks received over P2P\n# TYPE rosaria_p2p_blocks_received_total counter\nrosaria_p2p_blocks_received_total %d\n", blocksRx)
+	fmt.Fprintf(w, "# HELP rosaria_p2p_txs_received_total Total transactions received over P2P\n# TYPE rosaria_p2p_txs_received_total counter\nrosaria_p2p_txs_received_total %d\n", txsRx)
+	fmt.Fprintf(w, "# HELP rosaria_pow_hashes_total Cumulative PoW hash evaluations\n# TYPE rosaria_pow_hashes_total counter\nrosaria_pow_hashes_total %d\n", powHashes)
+	fmt.Fprintf(w, "# HELP rosaria_pow_hash_duration_seconds_total Cumulative CPU time spent in PoW hashing\n# TYPE rosaria_pow_hash_duration_seconds_total counter\nrosaria_pow_hash_duration_seconds_total %d.%09d\n", powDurNs/1_000_000_000, powDurNs%1_000_000_000)
+	fmt.Fprintf(w, "# HELP rosaria_process_resident_memory_bytes Go runtime memory obtained from OS\n# TYPE rosaria_process_resident_memory_bytes gauge\nrosaria_process_resident_memory_bytes %d\n", ms.Sys)
+	fmt.Fprintf(w, "# HELP rosaria_process_goroutines Current number of goroutines\n# TYPE rosaria_process_goroutines gauge\nrosaria_process_goroutines %d\n", runtime.NumGoroutine())
+	fmt.Fprintf(w, "# HELP rosaria_uptime_seconds Node API uptime in seconds\n# TYPE rosaria_uptime_seconds counter\nrosaria_uptime_seconds %d.%03d\n", uptime/time.Second, (uptime%time.Second)/time.Millisecond)
 }
 
 func isLoopbackAddr(addr string) bool {
