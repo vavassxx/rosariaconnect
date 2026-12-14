@@ -51,6 +51,8 @@ class WalletRepository(private val ctx: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val logLines = ArrayDeque<String>(60)
     val notifications = NotificationHelper(ctx)
+    val biometrics = BiometricAuthHelper(ctx)
+    var pendingLink: JSONObject? = null
 
     var sessionPassphrase: String? = null
         private set
@@ -289,6 +291,15 @@ class WalletRepository(private val ctx: Context) {
     }
 
     fun nodeRelayStatus(): JSONObject = JSONObject(Mobile.nodeAndRelayStatusJSON())
+
+    fun parseDeepLink(rawUri: String): JSONObject = JSONObject(Mobile.parseRosariaURIJSON(rawUri))
+
+    fun signAuthChallenge(challenge: String): JSONObject {
+        val pass = requirePass()
+        val res = JSONObject(Mobile.signChallengeJSON(walletFile.readBytes(), pass, challenge))
+        addLog("Signed service auth challenge")
+        return res
+    }
 
     private fun requirePass(): String = sessionPassphrase ?: error("Wallet is locked")
 }

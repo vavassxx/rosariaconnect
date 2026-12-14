@@ -45,6 +45,37 @@ class SettingsFragment : Fragment() {
             setOnCheckedChangeListener { _, checked -> repo.proMode = checked }
         }
         prefBox.addView(proSwitch)
+
+        if (repo.biometrics.isAvailable()) {
+            val bioSwitch = SwitchMaterial(ctx).apply {
+                text = "Biometric Unlock (KeyStore + Fingerprint/Face)"
+                setTextColor(Theme.TextPrimary)
+                isChecked = repo.biometrics.isEnabled()
+                setOnCheckedChangeListener { btn, checked ->
+                    if (!checked) {
+                        repo.biometrics.disable()
+                    } else {
+                        val pass = repo.sessionPassphrase
+                        if (pass == null) {
+                            btn.isChecked = false
+                            return@setOnCheckedChangeListener
+                        }
+                        repo.biometrics.enable(
+                            requireActivity(),
+                            pass,
+                            onSuccess = {
+                                android.widget.Toast.makeText(ctx, "Biometric unlock enabled", android.widget.Toast.LENGTH_SHORT).show()
+                            },
+                            onError = { err ->
+                                btn.isChecked = false
+                                android.widget.Toast.makeText(ctx, err, android.widget.Toast.LENGTH_LONG).show()
+                            }
+                        )
+                    }
+                }
+            }
+            prefBox.addView(bioSwitch)
+        }
         root.addView(prefCard)
 
         val (secCard, secBox) = Theme.sectionCard(ctx)

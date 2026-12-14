@@ -194,6 +194,26 @@ func (w *Wallet) PrimaryAddress() [crypto.PubKeySize]byte {
 	return w.pubOrder[0]
 }
 
+// SignAuthChallenge signs an off-chain service authentication challenge with the primary key.
+func (w *Wallet) SignAuthChallenge(challenge string) (pubHex, sigHex string, err error) {
+	w.mu.Lock()
+	pub := w.pubOrder[0]
+	priv, ok := w.keys[pub]
+	w.mu.Unlock()
+	if !ok {
+		return "", "", errors.New("wallet: primary key missing")
+	}
+	digest := crypto.TaggedHash(
+		crypto.DomainTag(w.networkID, types.CurrentSchemaVersion, "service-auth"),
+		[]byte(challenge),
+	)
+	sig, err := crypto.Sign(priv, digest)
+	if err != nil {
+		return "", "", err
+	}
+	return hex.EncodeToString(pub[:]), hex.EncodeToString(sig[:]), nil
+}
+
 // DeriveMessengerKey deterministically derives a dedicated secp256k1 keypair (account 1, index 0)
 // for the off-chain E2EE messenger without exposing raw seed bytes.
 func (w *Wallet) DeriveMessengerKey() (*secp256k1.PrivateKey, [crypto.PubKeySize]byte, error) {

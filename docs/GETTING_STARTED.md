@@ -141,6 +141,12 @@ go build -o ./bin/rosaria-wallet ./cmd/rosaria-wallet
   ```bash
   go run ./examples/service_echo --endpoint http://127.0.0.1:19778
   ```
+- **Протокол подключения кошелька к сервисам (`rosaria://`):**
+  Сервисы могут открывать или передавать ссылки формата `rosaria://` (поддерживается парсером `internal/uri` и deep-link обработчиком Android-клиента):
+  - `rosaria://connect?name=MyApp&rpc=http://192.168.1.42:19778&relay=/ip4/...&scope=read|sign` — подключить узел/релей сервиса к кошельку.
+  - `rosaria://pay?to=<PUBKEY_HEX>&amount=1.5&fee=1000&memo=order42` — открыть экран перевода с предзаполненными полями (поддерживается опциональный `&asset=<ASSET_ID_HEX>` для RNA).
+  - `rosaria://chat?to=<MESSENGER_PUB_HEX>&relay=/ip4/...&text=Hi` — открыть E2EE-чат с контактом.
+  - `rosaria://sign?challenge=<NONCE>&callback=https://...` — подписать off-chain challenge основным ключом кошелька (без траты средств).
 - **Rust SDK:** находится в [sdk/rust](../sdk/rust) (`cargo test`).
 - **Пользовательские нативные активы (RNA):** протокол поддерживает `ASSET_CREATE` (с обязательной регистрационной комиссией в `RSRIA`, на `devnet`/`regtest` — от `100 RSRIA`), `ASSET_MINT`, `ASSET_BURN`, `ASSET_AUTH_TRANSFER` и `ASSET_AUTH_REVOKE` на уровне UTXO (`AssetID = 0` зарезервирован для `RSRIA`). Детали — в [docs/SPEC.md §7.6](SPEC.md).
 

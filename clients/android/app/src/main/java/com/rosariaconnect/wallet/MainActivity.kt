@@ -1,6 +1,7 @@
 package com.rosariaconnect.wallet
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.os.Build
@@ -10,6 +11,7 @@ import android.view.Menu
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -93,14 +95,79 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         if (savedInstanceState == null) {
+            captureDeepLink(intent)
             if (repo.isUnlocked()) onWalletReady() else showOnboarding()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLink(intent)
+        if (repo.isUnlocked()) {
+            applyPendingDeepLink()
         }
     }
 
     fun onWalletReady() {
         bottomNav.visibility = View.VISIBLE
+        if (repo.pendingLink != null) {
+            applyPendingDeepLink()
+            return
+        }
         bottomNav.selectedItemId = TAB_WALLET
         showFragment(WalletFragment())
+    }
+
+    private fun captureDeepLink(intent: Intent?) {
+        val raw = intent?.dataString ?: return
+        if (!raw.startsWith("rosaria://", ignoreCase = true)) return
+        try {
+            repo.pendingLink = repo.parseDeepLink(raw)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Invalid rosaria:// link: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun applyPendingDeepLink() {
+        val link = repo.pendingLink ?: return
+        when (link.optString("action")) {
+            "connect" -> {
+                repo.pendingLink = null
+                val rpc = link.optString("rpc")
+                val relay = link.optString("relay")
+                val svcName = link.optString("name").ifEmpty { "Service" }
+                if (rpc.isNotEmpty()) repo.rpcUrl = rpc
+                if (relay.isNotEmpty()) repo.relayMaddr = relay
+                repo.addLog("Connected $svcName via rosaria://")
+                repo.notifications.post("Service Connected", "$svcName linked to wallet")
+                Toast.makeText(this, "Connected: $svcName", Toast.LENGTH_LONG).show()
+                bottomNav.selectedItemId = TAB_NETWORK
+                showFragment(NetworkFragment())
+            }
+            "pay" -> {
+                bottomNav.selectedItemId = TAB_WALLET
+                showFragment(WalletFragment())
+            }
+            "chat" -> {
+                bottomNav.selectedItemId = TAB_CHAT
+                showFragment(ChatFragment())
+            }
+            "sign" -> {
+                repo.pendingLink = null
+                val ch = link.optString("challenge")
+                repo.runAsync(
+                    work = { repo.signAuthChallenge(ch) },
+                    onSuccess = { res ->
+                        Theme.copyToClipboard(this, "Signed Challenge", res.toString())
+                        Toast.makeText(this, "Challenge signed & copied", Toast.LENGTH_LONG).show()
+                    },
+                    onError = { Toast.makeText(this, it.message, Toast.LENGTH_LONG).show() }
+                )
+                bottomNav.selectedItemId = TAB_WALLET
+                showFragment(WalletFragment())
+            }
+        }
     }
 
     fun lockWallet() {

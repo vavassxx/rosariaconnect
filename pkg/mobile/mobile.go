@@ -21,6 +21,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/uri"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 )
@@ -348,6 +349,40 @@ func FetchMessagesFromRelay(backupJSON []byte, passphrase, relayMaddr string) (s
 		}
 	}
 	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ParseRosariaURIJSON parses and validates a rosaria:// service/wallet deep-link URI.
+func ParseRosariaURIJSON(rawURI string) (string, error) {
+	req, err := uri.Parse(rawURI)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// SignChallengeJSON signs an off-chain service auth challenge using the wallet's primary key.
+func SignChallengeJSON(backupJSON []byte, passphrase, challenge string) (string, error) {
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	pubHex, sigHex, err := w.SignAuthChallenge(challenge)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(map[string]string{
+		"pubkey":    pubHex,
+		"signature": sigHex,
+		"challenge": challenge,
+	})
 	if err != nil {
 		return "", err
 	}

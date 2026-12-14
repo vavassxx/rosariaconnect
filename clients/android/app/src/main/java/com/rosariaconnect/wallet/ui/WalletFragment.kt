@@ -71,6 +71,15 @@ class WalletFragment : Fragment() {
         val (toTil, toEdit) = Theme.inputField(ctx, "Recipient PubKey (66 hex chars)")
         val (amtTil, amtEdit) = Theme.inputField(ctx, "Amount (RSRIA)", numeric = true)
         val (feeTil, feeEdit) = Theme.inputField(ctx, "Fee (base units)", initial = "1000", numeric = true)
+        repo.pendingLink?.let { link ->
+            if (link.optString("action") == "pay") {
+                toEdit.setText(link.optString("to"))
+                amtEdit.setText(link.optString("amount"))
+                val f = link.optLong("fee", 0L)
+                if (f > 0L) feeEdit.setText(f.toString())
+                repo.pendingLink = null
+            }
+        }
         val broadcastSwitch = SwitchMaterial(ctx).apply {
             text = "Broadcast to Core API node"
             setTextColor(Theme.TextSecondary)

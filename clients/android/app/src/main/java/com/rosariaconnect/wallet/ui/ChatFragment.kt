@@ -55,6 +55,18 @@ class ChatFragment : Fragment() {
         sendBox.addView(Theme.heading(ctx, "New Encrypted Message"))
         val (toTil, toEdit) = Theme.inputField(ctx, "Recipient Messenger PubKey (hex)")
         val (msgTil, msgEdit) = Theme.inputField(ctx, "Message", multiline = true)
+        repo.pendingLink?.let { link ->
+            if (link.optString("action") == "chat") {
+                val r = link.optString("relay")
+                if (r.isNotEmpty()) {
+                    repo.relayMaddr = r
+                    relayEdit.setText(r)
+                }
+                toEdit.setText(link.optString("to"))
+                msgEdit.setText(link.optString("text"))
+                repo.pendingLink = null
+            }
+        }
         sendBox.addView(toTil)
         sendBox.addView(msgTil)
 

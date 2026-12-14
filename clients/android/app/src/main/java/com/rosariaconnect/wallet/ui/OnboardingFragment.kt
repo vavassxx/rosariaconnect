@@ -51,6 +51,21 @@ class OnboardingFragment : Fragment() {
             })
             val (passTil, passEdit) = Theme.inputField(ctx, "Passphrase", password = true)
             box.addView(passTil)
+            if (repo.biometrics.isAvailable() && repo.biometrics.isEnabled()) {
+                box.addView(Theme.primaryButton(ctx, "Unlock with Biometrics") {
+                    repo.biometrics.authenticateAndDecrypt(
+                        requireActivity(),
+                        onPassphrase = { decryptedPass ->
+                            repo.runAsync(
+                                work = { repo.unlock(decryptedPass) },
+                                onSuccess = { (requireActivity() as MainActivity).onWalletReady() },
+                                onError = { showError(it.message ?: "Biometric unlock failed") }
+                            )
+                        },
+                        onError = { showError(it) }
+                    )
+                })
+            }
             box.addView(Theme.primaryButton(ctx, "Unlock") {
                 val pass = passEdit.text?.toString().orEmpty()
                 if (pass.isEmpty()) return@primaryButton showError("Passphrase required")
