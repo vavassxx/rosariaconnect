@@ -129,13 +129,15 @@ jobs:
         run: |
           mkdir -p clients/ios/Frameworks dist
           gomobile bind -v -ldflags="-checklinkname=0" -target=ios -iosversion=16.0 -o clients/ios/Frameworks/Mobile.xcframework ./pkg/mobile
-      - name: Build iOS Simulator App
+      - name: Build unsigned iOS IPA
         run: |
           cd clients/ios
           xcodegen generate
-          xcodebuild -project RosariaConnect.xcodeproj -scheme RosariaConnect -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO -derivedDataPath build clean build
-          cp -R build/Build/Products/Debug-iphonesimulator/RosariaConnect.app ../../dist/RosariaConnect-ios-sim.app
+          xcodebuild -project RosariaConnect.xcodeproj -scheme RosariaConnect -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -derivedDataPath build clean build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/RosariaConnect.app Payload/
+          zip -qr ../../dist/RosariaConnect-ios-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: rosariaconnect-ios-sim
-          path: dist/
+          name: rosariaconnect-ios-ipa
+          path: dist/RosariaConnect-ios-unsigned.ipa

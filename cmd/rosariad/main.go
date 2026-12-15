@@ -80,7 +80,8 @@ Commands:
   mine         Mine a block with optional transactions (--db, --pub, --txs, --devnet)
   apply-block  Validate and apply a canonical hex block (--db, --block, --devnet)
   send         Build and sign a TRANSFER or BURN transaction (--db, --priv, --to, --amount, --fee, --burn, --devnet)
-  node         Run a libp2p node (--db, --listen, --bootstrap, --devnet)`
+  node         Run a libp2p node (--db, --listen, --bootstrap, --lan, --devnet, --tui)
+  tui          Launch the interactive Node Configuration & Dashboard TUI`
 }
 
 func run(args []string) error {
@@ -103,6 +104,8 @@ func run(args []string) error {
 		return cmdSend(args[1:])
 	case "node":
 		return cmdNode(args[1:])
+	case "tui":
+		return cmdNodeTUI()
 	default:
 		return fmt.Errorf("unknown subcommand %q\n\n%s", args[0], usage())
 	}
@@ -459,8 +462,12 @@ func cmdNode(args []string) error {
 	pruneKeep := fs.Uint64("prune-keep", 0, "keep only N recent block bodies (0 = archive mode)")
 	devnet := fs.Bool("devnet", false, "run with devnet (testnet + Argon2id + DAA)")
 	lan := fs.Bool("lan", false, "bind Core API on 0.0.0.0 for LAN (192.168.x.x) and enable mDNS auto-discovery")
+	tuiMode := fs.Bool("tui", false, "launch interactive Node Configuration & Dashboard TUI")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *tuiMode {
+		return cmdNodeTUI()
 	}
 
 	if *lan && *rpcAddr == "127.0.0.1:19778" {
