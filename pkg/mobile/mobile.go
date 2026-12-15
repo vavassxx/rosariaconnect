@@ -401,8 +401,14 @@ var (
 	activeNode *nodeRelayHandle
 )
 
-// StartNodeAndRelay starts a persistent L1 P2P full node and an E2EE messenger relay.
-func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, listenRelay, bootstrapCSV string) (string, error) {
+// StartNodeAndRelay starts a persistent L1 P2P full node and an E2EE messenger relay
+// with configurable listen addresses, bootstrap peers, LAN discovery, NAT port mapping, and pruning.
+func StartNodeAndRelay(
+	backupJSON []byte,
+	passphrase, chainDBPath, listenP2P, listenRelay, bootstrapCSV string,
+	enableLAN, enableNAT bool,
+	pruneKeep int64,
+) (string, error) {
 	nodeMu.Lock()
 	defer nodeMu.Unlock()
 	if activeNode != nil {
@@ -417,7 +423,10 @@ func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, li
 		return "", err
 	}
 	netID := w.Summary().NetworkID
-	st, err := storage.OpenNetwork(chainDBPath, netID)
+	if pruneKeep < 0 {
+		pruneKeep = 0
+	}
+	st, err := storage.OpenNetworkWithPruning(chainDBPath, netID, uint64(pruneKeep))
 	if err != nil {
 		return "", err
 	}
@@ -447,8 +456,8 @@ func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, li
 		Bootstrap:   peers,
 		BlockReward: ledger.RegtestBlockReward,
 		PoWFunc:     powFn,
-		EnableNAT:   true,
-		EnableMDNS:  true,
+		EnableNAT:   enableNAT,
+		EnableMDNS:  enableLAN,
 	}, st, pool)
 	if err != nil {
 		cancel()
@@ -460,7 +469,7 @@ func StartNodeAndRelay(backupJSON []byte, passphrase, chainDBPath, listenP2P, li
 		ListenAddrs: []string{listenRelay},
 		Identity:    priv,
 		EnableRelay: true,
-		EnableNAT:   true,
+		EnableNAT:   enableNAT,
 	})
 	if err != nil {
 		_ = p2pNode.Close()

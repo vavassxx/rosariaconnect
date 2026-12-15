@@ -4,8 +4,9 @@ import UIKit
 
 /// Single ObservableObject mediating between SwiftUI views and the pure-Go Mobile XCFramework.
 final class WalletRepository: ObservableObject {
-    static let netDevnet: Int64 = 1
-    static let netRegtest: Int64 = 2
+    static let netMainnet: Int64 = 1
+    static let netDevnet: Int64 = 2
+    static let netRegtest: Int64 = 3
 
     @Published var isUnlocked = false
     @Published var summary: WalletSummary?
@@ -32,6 +33,24 @@ final class WalletRepository: ObservableObject {
     @Published var preferredNetworkId: Int64 {
         didSet { UserDefaults.standard.set(preferredNetworkId, forKey: "network_id") }
     }
+    @Published var nodeListenP2P: String {
+        didSet { UserDefaults.standard.set(nodeListenP2P.trimmingCharacters(in: .whitespaces), forKey: "node_listen_p2p") }
+    }
+    @Published var nodeListenRelay: String {
+        didSet { UserDefaults.standard.set(nodeListenRelay.trimmingCharacters(in: .whitespaces), forKey: "node_listen_relay") }
+    }
+    @Published var nodeBootstrap: String {
+        didSet { UserDefaults.standard.set(nodeBootstrap.trimmingCharacters(in: .whitespaces), forKey: "node_bootstrap") }
+    }
+    @Published var nodeEnableLAN: Bool {
+        didSet { UserDefaults.standard.set(nodeEnableLAN, forKey: "node_enable_lan") }
+    }
+    @Published var nodeEnableNAT: Bool {
+        didSet { UserDefaults.standard.set(nodeEnableNAT, forKey: "node_enable_nat") }
+    }
+    @Published var nodePruneKeep: Int64 {
+        didSet { UserDefaults.standard.set(max(0, nodePruneKeep), forKey: "node_prune_keep") }
+    }
 
     let notifications = NotificationHelper()
     let biometrics = BiometricAuthHelper()
@@ -44,7 +63,13 @@ final class WalletRepository: ObservableObject {
         self.relayMaddr = d.string(forKey: "relay_maddr") ?? ""
         self.proMode = d.bool(forKey: "pro_mode")
         let nid = d.integer(forKey: "network_id")
-        self.preferredNetworkId = nid > 0 ? Int64(nid) : Self.netDevnet
+        self.preferredNetworkId = (nid == Int(Self.netMainnet) || nid == Int(Self.netDevnet) || nid == Int(Self.netRegtest)) ? Int64(nid) : Self.netDevnet
+        self.nodeListenP2P = d.string(forKey: "node_listen_p2p") ?? "/ip4/0.0.0.0/tcp/19777"
+        self.nodeListenRelay = d.string(forKey: "node_listen_relay") ?? "/ip4/0.0.0.0/tcp/19888"
+        self.nodeBootstrap = d.string(forKey: "node_bootstrap") ?? ""
+        self.nodeEnableLAN = (d.object(forKey: "node_enable_lan") as? Bool) ?? true
+        self.nodeEnableNAT = (d.object(forKey: "node_enable_nat") as? Bool) ?? true
+        self.nodePruneKeep = max(0, Int64(d.integer(forKey: "node_prune_keep")))
     }
 
     private var docsDir: URL {
@@ -54,7 +79,13 @@ final class WalletRepository: ObservableObject {
     var walletFile: URL { docsDir.appendingPathComponent("wallet.json") }
 
     func chainDbFile() -> URL {
-        let tag = preferredNetworkId == Self.netDevnet ? "devnet" : "regtest"
+        let nid = summary?.networkId ?? preferredNetworkId
+        let tag: String
+        switch nid {
+        case Self.netMainnet: tag = "mainnet"
+        case Self.netDevnet: tag = "devnet"
+        default: tag = "regtest"
+        }
         return docsDir.appendingPathComponent("chain_\(tag).db")
     }
 
@@ -63,7 +94,11 @@ final class WalletRepository: ObservableObject {
     }
 
     func networkLabel() -> String {
-        (summary?.networkId ?? preferredNetworkId) == Self.netDevnet ? "DEVNET" : "REGTEST"
+        switch summary?.networkId ?? preferredNetworkId {
+        case Self.netMainnet: return "MAINNET"
+        case Self.netDevnet: return "DEVNET"
+        default: return "REGTEST"
+        }
     }
 
     func addLog(_ msg: String) {
@@ -207,11 +242,24 @@ final class WalletRepository: ObservableObject {
         return "Network ID: \(dict["network_id"] ?? 0)\nTip Height: \(dict["tip_height"] ?? 0)\nAPI Version: \(dict["api_version"] ?? "")"
     }
 
-    func startNodeRelay(bootstrap: String) throws -> String {
+    func startNodeRelay() throws -> String {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
+        let p2p = nodeListenP2P.isEmpty ? "/ip4/0.0.0.0/tcp/19777" : nodeListenP2P
+        let relay = nodeListenRelay.isEmpty ? "/ip4/0.0.0.0/tcp/19888" : nodeListenRelay
         let resStr = try callGo {
-            MobileStartNodeAndRelay(backup, pass, chainDbFile().path, "/ip4/0.0.0.0/tcp/19777", "/ip4/0.0.0.0/tcp/19888", bootstrap, $0)
+            MobileStartNodeAndRelay(
+                backup,
+                pass,
+                chainDbFile().path,
+                p2p,
+                relay,
+                nodeBootstrap,
+                nodeEnableLAN,
+                nodeEnableNAT,
+                nodePruneKeep,
+                $0
+            )
         }
         DispatchQueue.main.async { self.keepAwake = true }
         addLog("Started Keep-Awake Node + Relay")

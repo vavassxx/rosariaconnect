@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -98,7 +99,21 @@ func NewServer(cfg Config, store *storage.Store, pool *mempool.Pool, node *p2p.N
 		startedAt: time.Now(),
 		subs:      make(map[*websocket.Conn]string),
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(*http.Request) bool { return true },
+			CheckOrigin: func(r *http.Request) bool {
+				if cfg.AuthToken != "" {
+					return true
+				}
+				orig := strings.TrimSpace(r.Header.Get("Origin"))
+				if orig == "" {
+					return true
+				}
+				u, err := url.Parse(orig)
+				if err != nil {
+					return false
+				}
+				host := u.Hostname()
+				return host == "localhost" || host == "127.0.0.1" || host == "::1"
+			},
 		},
 	}
 

@@ -142,9 +142,14 @@ func (d *Daemon) walletPath() string { return filepath.Join(d.dataDir, "wallet.j
 func (d *Daemon) configPath() string { return filepath.Join(d.dataDir, "tui-config.json") }
 func (d *Daemon) pidPath() string    { return filepath.Join(d.dataDir, "tui-daemon.pid") }
 func (d *Daemon) dbPath(netID uint32) string {
-	name := "chain_regtest.db"
-	if netID == types.NetworkTestnet {
+	var name string
+	switch netID {
+	case types.NetworkMainnet:
+		name = "chain_mainnet.db"
+	case types.NetworkTestnet:
 		name = "chain_devnet.db"
+	default:
+		name = "chain_regtest.db"
 	}
 	return filepath.Join(d.dataDir, name)
 }

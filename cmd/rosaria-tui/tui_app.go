@@ -9,6 +9,9 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/vavassxx/rosariaconnect/internal/termui"
+	"github.com/vavassxx/rosariaconnect/internal/types"
 )
 
 type tuiTab int
@@ -71,11 +74,11 @@ type tuiApp struct {
 
 func runTUI(sockPath string) error {
 	fd := int(os.Stdin.Fd())
-	old, err := enableRawMode(fd)
+	old, err := termui.EnableRawMode(fd)
 	if err != nil {
 		return err
 	}
-	defer restoreTerm(fd, old)
+	defer termui.Restore(fd, old)
 
 	fmt.Print(ansiAltScreenOn)
 	defer fmt.Print(ansiAltScreenOff)
@@ -599,7 +602,7 @@ func (a *tuiApp) activateSettings() {
 }
 
 func (a *tuiApp) render() {
-	w, _ := termSize()
+	w, _ := termui.Size()
 	if w > 96 {
 		w = 96
 	}
@@ -607,8 +610,11 @@ func (a *tuiApp) render() {
 	b.WriteString(ansiClearHome)
 
 	netTag := "REGTEST"
-	if a.status.NetworkID == 1 {
+	switch a.status.NetworkID {
+	case types.NetworkTestnet:
 		netTag = "DEVNET"
+	case types.NetworkMainnet:
+		netTag = "MAINNET"
 	}
 	bell := ""
 	if a.status.UnreadAlerts > 0 {

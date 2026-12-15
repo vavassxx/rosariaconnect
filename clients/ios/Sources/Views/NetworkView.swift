@@ -4,7 +4,6 @@ struct NetworkView: View {
     @EnvironmentObject var repo: WalletRepository
     @State private var mineOutput = "Idle — ready to mine"
     @State private var nodeOutput = "Not queried yet"
-    @State private var bootstrap = ""
     @State private var embeddedOutput = "Status: STOPPED"
 
     var body: some View {
@@ -69,12 +68,39 @@ struct NetworkView: View {
                         Text("Full Node + Relay (Keep-Awake)")
                             .font(.headline)
                             .foregroundColor(Theme.textPrimary)
-                        Text("Runs L1 P2P (:19777) + E2EE relay (:19888) on local Wi-Fi while screen stays awake.")
+                        Text("Runs L1 P2P + E2EE relay on local Wi-Fi while screen stays awake.")
                             .font(.caption)
                             .foregroundColor(Theme.textSecondary)
-                        TextField("Bootstrap Multiaddr (optional)", text: $bootstrap)
+
+                        TextField("P2P Listen (/ip4/0.0.0.0/tcp/19777)", text: $repo.nodeListenP2P)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.caption, design: .monospaced))
+                        TextField("Relay Listen (/ip4/0.0.0.0/tcp/19888)", text: $repo.nodeListenRelay)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                        TextField("Bootstrap Multiaddr(s), comma-separated", text: $repo.nodeBootstrap)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                        TextField(
+                            "Prune Keep Blocks (0 = full archive)",
+                            text: Binding(
+                                get: { String(repo.nodePruneKeep) },
+                                set: { repo.nodePruneKeep = max(0, Int64($0.trimmingCharacters(in: .whitespaces)) ?? 0) }
+                            )
+                        )
+                        .keyboardType(.numberPad)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.caption, design: .monospaced))
+
+                        Toggle("LAN Auto-Discovery (192.168.x.x)", isOn: $repo.nodeEnableLAN)
+                            .font(.subheadline)
+                            .foregroundColor(Theme.textPrimary)
+                            .tint(Theme.accent)
+                        Toggle("UPnP / NAT-PMP Port Mapping", isOn: $repo.nodeEnableNAT)
+                            .font(.subheadline)
+                            .foregroundColor(Theme.textPrimary)
+                            .tint(Theme.accent)
+
                         Text(embeddedOutput)
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundColor(Theme.textSecondary)
@@ -83,7 +109,7 @@ struct NetworkView: View {
                             Button("Start") {
                                 DispatchQueue.global(qos: .userInitiated).async {
                                     do {
-                                        let st = try repo.startNodeRelay(bootstrap: bootstrap)
+                                        let st = try repo.startNodeRelay()
                                         DispatchQueue.main.async { embeddedOutput = st }
                                     } catch {
                                         DispatchQueue.main.async { embeddedOutput = error.localizedDescription }
@@ -99,6 +125,19 @@ struct NetworkView: View {
                             }
                             .buttonStyle(.bordered)
                             .tint(Theme.danger)
+
+                            Button("Status") {
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    do {
+                                        let st = try repo.nodeRelayStatus()
+                                        DispatchQueue.main.async { embeddedOutput = st }
+                                    } catch {
+                                        DispatchQueue.main.async { embeddedOutput = error.localizedDescription }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.accent)
                         }
                     }
                 }

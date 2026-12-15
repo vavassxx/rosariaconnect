@@ -597,12 +597,26 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 	return buf[0], buf[1:], nil
 }
 
+const maxBanEntries = 4096
+
 func (n *Node) penalize(pid peer.ID, pts int) {
+	now := time.Now()
 	n.mu.Lock()
+	if len(n.banScores) >= maxBanEntries {
+		for k, exp := range n.banned {
+			if now.After(exp) {
+				delete(n.banned, k)
+				delete(n.banScores, k)
+			}
+		}
+		if len(n.banScores) >= maxBanEntries {
+			clear(n.banScores)
+		}
+	}
 	n.banScores[pid] += pts
 	shouldBan := n.banScores[pid] >= banThreshold
 	if shouldBan {
-		n.banned[pid] = time.Now().Add(banDuration)
+		n.banned[pid] = now.Add(banDuration)
 	}
 	n.mu.Unlock()
 	if shouldBan {

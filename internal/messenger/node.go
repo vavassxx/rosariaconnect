@@ -24,11 +24,13 @@ import (
 const ProtocolID = protocol.ID("/rosaria/messenger/1.0.0")
 
 const (
-	maxMsgSize        = 2 * 1024 * 1024
-	streamDeadline    = 10 * time.Second
-	defaultTTL        = 24 * time.Hour
-	maxRelayTTL       = 7 * 24 * time.Hour
-	maxInboxPerPubKey = 256
+	maxMsgSize         = 2 * 1024 * 1024
+	streamDeadline     = 10 * time.Second
+	defaultTTL         = 24 * time.Hour
+	maxRelayTTL        = 7 * 24 * time.Hour
+	maxInboxPerPubKey  = 256
+	maxRelayRecipients = 4096
+	maxLocalInbox      = 4096
 )
 
 const (
@@ -279,7 +281,10 @@ func (n *Node) handleStream(s network.Stream) {
 			return
 		}
 		if n.cfg.EnableRelay {
-			n.storeForRelay(env)
+			if !n.storeForRelay(env) {
+				_ = writePacket(s, cmdAck, []byte("full"))
+				return
+			}
 			_ = writePacket(s, cmdAck, []byte("ok"))
 			return
 		}
@@ -327,6 +332,9 @@ func (n *Node) acceptEnvelope(env Envelope) bool {
 		clear(n.seen)
 	}
 	n.seen[env.MsgID] = struct{}{}
+	if len(n.inbox) >= maxLocalInbox {
+		n.inbox = n.inbox[1:]
+	}
 	n.inbox = append(n.inbox, DecryptedMessage{
 		MsgID:      env.MsgID,
 		SenderPub:  sender,
@@ -338,17 +346,36 @@ func (n *Node) acceptEnvelope(env Envelope) bool {
 	return true
 }
 
-func (n *Node) storeForRelay(env Envelope) {
+func (n *Node) storeForRelay(env Envelope) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	now := time.Now().Unix()
+	if _, exists := n.relay[env.RecipientPub]; !exists && len(n.relay) >= maxRelayRecipients {
+		// Evict expired envelopes across all recipients before rejecting.
+		for k, list := range n.relay {
+			kept := list[:0]
+			for _, e := range list {
+				if e.ExpiresAt > now {
+					kept = append(kept, e)
+				}
+			}
+			if len(kept) == 0 {
+				delete(n.relay, k)
+			} else {
+				n.relay[k] = kept
+			}
+		}
+		if len(n.relay) >= maxRelayRecipients {
+			return false
+		}
+	}
 	q := n.relay[env.RecipientPub]
 	// Prune expired entries first.
 	filtered := q[:0]
 	for _, e := range q {
 		if e.ExpiresAt > now {
 			if e.MsgID == env.MsgID {
-				return // deduplicate on relay too
+				return true // deduplicate on relay too
 			}
 			filtered = append(filtered, e)
 		}
@@ -358,6 +385,7 @@ func (n *Node) storeForRelay(env Envelope) {
 	}
 	filtered = append(filtered, env)
 	n.relay[env.RecipientPub] = filtered
+	return true
 }
 
 func (n *Node) popRelay(pub [crypto.PubKeySize]byte, now int64) []Envelope {

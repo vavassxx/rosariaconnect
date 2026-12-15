@@ -9,6 +9,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.Fragment
+import com.google.android.material.switchmaterial.SwitchMaterial
 import com.rosariaconnect.wallet.MainActivity
 import com.rosariaconnect.wallet.data.WalletRepository
 import com.rosariaconnect.wallet.ui.Theme.dp
@@ -96,19 +97,37 @@ class NetworkFragment : Fragment() {
         }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
         root.addView(rpcCard)
 
-        // Embedded Full Node + Messenger Relay (Keep-Awake)
+        // Embedded Full Node + Messenger Relay (Configurable + Keep-Awake)
         val (embCard, embBox) = Theme.sectionCard(ctx, alt = true)
         embBox.addView(Theme.heading(ctx, "Full Node + Relay (Keep-Awake)"))
         embBox.addView(
             Theme.caption(
                 ctx,
-                "Runs L1 P2P node (:19777) + E2EE relay (:19888) in a foreground Keep-Awake service.",
+                "Configure and run an L1 P2P node + E2EE relay in a foreground Keep-Awake service.",
                 Theme.TextSecondary,
                 12f
             ).apply { setPadding(0, 0, 0, ctx.dp(8)) }
         )
-        val (bootTil, bootEdit) = Theme.inputField(ctx, "Bootstrap Multiaddr (optional)")
+        val (p2pTil, p2pEdit) = Theme.inputField(ctx, "P2P Listen Multiaddr", initial = repo.nodeListenP2P)
+        val (relTil, relEdit) = Theme.inputField(ctx, "Relay Listen Multiaddr", initial = repo.nodeListenRelay)
+        val (bootTil, bootEdit) = Theme.inputField(ctx, "Bootstrap Multiaddr(s) (optional)", initial = repo.nodeBootstrap)
+        val (pruneTil, pruneEdit) = Theme.inputField(ctx, "Prune Keep Blocks (0 = archive)", initial = repo.nodePruneKeep.toString(), numeric = true)
+        val lanSwitch = SwitchMaterial(ctx).apply {
+            text = "LAN 192.168.x.x Auto-Discovery (UDP :19779)"
+            setTextColor(Theme.TextPrimary)
+            isChecked = repo.nodeEnableLAN
+        }
+        val natSwitch = SwitchMaterial(ctx).apply {
+            text = "Enable UPnP / NAT-PMP Port Mapping"
+            setTextColor(Theme.TextPrimary)
+            isChecked = repo.nodeEnableNAT
+        }
+        embBox.addView(p2pTil)
+        embBox.addView(relTil)
         embBox.addView(bootTil)
+        embBox.addView(pruneTil)
+        embBox.addView(lanSwitch)
+        embBox.addView(natSwitch)
         embeddedNodeView = Theme.monoBadge(ctx, "Status: STOPPED").apply {
             setOnClickListener {
                 val txt = text?.toString().orEmpty()
@@ -119,7 +138,13 @@ class NetworkFragment : Fragment() {
 
         val startBtn = Theme.primaryButton(ctx, "Start Node + Relay") {
             try {
-                repo.startNodeRelayService(bootEdit.text?.toString().orEmpty())
+                repo.nodeListenP2P = p2pEdit.text?.toString().orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19777" }
+                repo.nodeListenRelay = relEdit.text?.toString().orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19888" }
+                repo.nodeBootstrap = bootEdit.text?.toString().orEmpty()
+                repo.nodePruneKeep = pruneEdit.text?.toString()?.toLongOrNull() ?: 0L
+                repo.nodeEnableLAN = lanSwitch.isChecked
+                repo.nodeEnableNAT = natSwitch.isChecked
+                repo.startNodeRelayService()
                 embeddedNodeView.text = "Starting Keep-Awake service..."
                 embeddedNodeView.postDelayed({ refreshEmbeddedStatus() }, 1200L)
             } catch (e: Exception) {

@@ -6,9 +6,17 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 )
 
-const lanDiscoveryPort = 19779
+const (
+	lanDiscoveryPort     = 19779
+	lanMaxConcurrentDial = 8
+	lanDialCooldown      = 10 * time.Second
+)
 
 func (n *Node) startLANDiscovery() {
 	pc, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", lanDiscoveryPort))
@@ -26,6 +34,9 @@ func (n *Node) startLANDiscovery() {
 	prefix := fmt.Sprintf("ROSARIA_LAN:%d:", n.cfg.NetworkID)
 	go func() {
 		buf := make([]byte, 1024)
+		sem := make(chan struct{}, lanMaxConcurrentDial)
+		recentDial := make(map[peer.ID]time.Time)
+
 		for {
 			sz, _, err := pc.ReadFrom(buf)
 			if err != nil {
@@ -38,15 +49,38 @@ func (n *Node) startLANDiscovery() {
 			if !strings.HasPrefix(msg, prefix) {
 				continue
 			}
-			maddr := strings.TrimPrefix(msg, prefix)
-			if strings.Contains(maddr, "/p2p/"+n.host.ID().String()) {
+			maddrStr := strings.TrimPrefix(msg, prefix)
+			ma, err := multiaddr.NewMultiaddr(maddrStr)
+			if err != nil {
 				continue
 			}
-			go func(addr string) {
-				ctx, cancel := context.WithTimeout(n.ctx, 4*time.Second)
-				defer cancel()
-				_ = n.ConnectAddr(ctx, addr)
-			}(maddr)
+			info, err := peer.AddrInfoFromP2pAddr(ma)
+			if err != nil || info.ID == n.host.ID() {
+				continue
+			}
+			if n.host.Network().Connectedness(info.ID) == network.Connected {
+				continue
+			}
+			now := time.Now()
+			if len(recentDial) >= 256 {
+				clear(recentDial)
+			}
+			if last, ok := recentDial[info.ID]; ok && now.Sub(last) < lanDialCooldown {
+				continue
+			}
+			recentDial[info.ID] = now
+
+			select {
+			case sem <- struct{}{}:
+				go func(addr string) {
+					defer func() { <-sem }()
+					ctx, cancel := context.WithTimeout(n.ctx, 4*time.Second)
+					defer cancel()
+					_ = n.ConnectAddr(ctx, addr)
+				}(maddrStr)
+			default:
+				// Concurrency cap reached; skip this beacon and try on next interval.
+			}
 		}
 	}()
 
@@ -70,7 +104,7 @@ func (n *Node) startLANBroadcaster() {
 
 		sendBeacon := func() {
 			for _, a := range n.Addrs() {
-				if strings.Contains(a, "/ip4/192.168.") || strings.Contains(a, "/ip4/10.") || strings.Contains(a, "/ip4/172.") {
+				if isPrivateIPv4Multiaddr(a) {
 					payload := fmt.Sprintf("ROSARIA_LAN:%d:%s", n.cfg.NetworkID, a)
 					_, _ = conn.Write([]byte(payload))
 				}
@@ -89,5 +123,15 @@ func (n *Node) startLANBroadcaster() {
 	}()
 }
 
-// WaitUntilContext ensures unused context import check if needed.
-var _ context.Context
+func isPrivateIPv4Multiaddr(maddr string) bool {
+	if !strings.HasPrefix(maddr, "/ip4/") {
+		return false
+	}
+	rest := strings.TrimPrefix(maddr, "/ip4/")
+	ipStr, _, ok := strings.Cut(rest, "/")
+	if !ok {
+		return false
+	}
+	ip := net.ParseIP(ipStr)
+	return ip != nil && ip.IsPrivate()
+}

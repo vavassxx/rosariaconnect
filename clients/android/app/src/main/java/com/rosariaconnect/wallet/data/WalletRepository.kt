@@ -36,14 +36,21 @@ data class ChatMessage(
 class WalletRepository(private val ctx: Context) {
 
     companion object {
-        const val NET_REGTEST = 2L
-        const val NET_DEVNET = 1L
+        const val NET_MAINNET = 1L
+        const val NET_DEVNET = 2L
+        const val NET_REGTEST = 3L
         private const val PREFS = "rosaria_prefs"
         private const val KEY_RPC_URL = "rpc_url"
         private const val KEY_RPC_TOKEN = "rpc_token"
         private const val KEY_RELAY = "relay_maddr"
         private const val KEY_PRO_MODE = "pro_mode"
         private const val KEY_NET_ID = "network_id"
+        private const val KEY_NODE_P2P = "node_listen_p2p"
+        private const val KEY_NODE_RELAY = "node_listen_relay"
+        private const val KEY_NODE_BOOT = "node_bootstrap"
+        private const val KEY_NODE_LAN = "node_enable_lan"
+        private const val KEY_NODE_NAT = "node_enable_nat"
+        private const val KEY_NODE_PRUNE = "node_prune_keep"
     }
 
     private val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -63,8 +70,12 @@ class WalletRepository(private val ctx: Context) {
     val walletFile: File
         get() = File(ctx.filesDir, "wallet.json")
 
-    fun chainDbFile(netId: Long = preferredNetworkId): File {
-        val tag = if (netId == NET_DEVNET) "devnet" else "regtest"
+    fun chainDbFile(netId: Long = cachedSummary?.networkId ?: preferredNetworkId): File {
+        val tag = when (netId) {
+            NET_MAINNET -> "mainnet"
+            NET_DEVNET -> "devnet"
+            else -> "regtest"
+        }
         return File(ctx.filesDir, "chain_$tag.db")
     }
 
@@ -97,8 +108,33 @@ class WalletRepository(private val ctx: Context) {
         get() = prefs.getLong(KEY_NET_ID, NET_DEVNET)
         set(v) = prefs.edit().putLong(KEY_NET_ID, v).apply()
 
+    var nodeListenP2P: String
+        get() = prefs.getString(KEY_NODE_P2P, "/ip4/0.0.0.0/tcp/19777") ?: "/ip4/0.0.0.0/tcp/19777"
+        set(v) = prefs.edit().putString(KEY_NODE_P2P, v.trim()).apply()
+
+    var nodeListenRelay: String
+        get() = prefs.getString(KEY_NODE_RELAY, "/ip4/0.0.0.0/tcp/19888") ?: "/ip4/0.0.0.0/tcp/19888"
+        set(v) = prefs.edit().putString(KEY_NODE_RELAY, v.trim()).apply()
+
+    var nodeBootstrap: String
+        get() = prefs.getString(KEY_NODE_BOOT, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_NODE_BOOT, v.trim()).apply()
+
+    var nodeEnableLAN: Boolean
+        get() = prefs.getBoolean(KEY_NODE_LAN, true)
+        set(v) = prefs.edit().putBoolean(KEY_NODE_LAN, v).apply()
+
+    var nodeEnableNAT: Boolean
+        get() = prefs.getBoolean(KEY_NODE_NAT, true)
+        set(v) = prefs.edit().putBoolean(KEY_NODE_NAT, v).apply()
+
+    var nodePruneKeep: Long
+        get() = prefs.getLong(KEY_NODE_PRUNE, 0L)
+        set(v) = prefs.edit().putLong(KEY_NODE_PRUNE, v.coerceAtLeast(0L)).apply()
+
     fun networkLabel(netId: Long = cachedSummary?.networkId ?: preferredNetworkId): String =
         when (netId) {
+            NET_MAINNET -> "MAINNET"
             NET_DEVNET -> "DEVNET"
             NET_REGTEST -> "REGTEST"
             else -> "NET-$netId"
@@ -268,17 +304,22 @@ class WalletRepository(private val ctx: Context) {
 
     fun exportBackupText(): String = walletFile.readText()
 
-    fun startNodeRelayService(bootstrap: String) {
+    fun startNodeRelayService() {
         val pass = requirePass()
         val intent = Intent(ctx, NodeForegroundService::class.java).apply {
             action = NodeForegroundService.ACTION_START
             putExtra(NodeForegroundService.EXTRA_BACKUP, walletFile.readBytes())
             putExtra(NodeForegroundService.EXTRA_PASS, pass)
             putExtra(NodeForegroundService.EXTRA_DB, chainDbFile().absolutePath)
-            putExtra(NodeForegroundService.EXTRA_BOOTSTRAP, bootstrap.trim())
+            putExtra(NodeForegroundService.EXTRA_LISTEN_P2P, nodeListenP2P)
+            putExtra(NodeForegroundService.EXTRA_LISTEN_RELAY, nodeListenRelay)
+            putExtra(NodeForegroundService.EXTRA_BOOTSTRAP, nodeBootstrap)
+            putExtra(NodeForegroundService.EXTRA_ENABLE_LAN, nodeEnableLAN)
+            putExtra(NodeForegroundService.EXTRA_ENABLE_NAT, nodeEnableNAT)
+            putExtra(NodeForegroundService.EXTRA_PRUNE_KEEP, nodePruneKeep)
         }
         ContextCompat.startForegroundService(ctx, intent)
-        addLog("Started Keep-Awake Node+Relay service")
+        addLog("Started Keep-Awake Node+Relay (LAN=$nodeEnableLAN, NAT=$nodeEnableNAT, prune=$nodePruneKeep)")
         notifications.post("Node + Relay Started", "Running with Keep-Awake service")
     }
 

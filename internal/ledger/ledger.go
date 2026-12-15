@@ -209,6 +209,27 @@ func (u *UTXOSet) StateHash(networkID, version uint32) types.Hash {
 		binary.LittleEndian.PutUint64(tmp8[:], r.UpdatedHeight)
 		buf = append(buf, tmp8[:]...)
 	}
+
+	aids := make([]types.Hash, 0, len(u.assets))
+	for id := range u.assets {
+		aids = append(aids, id)
+	}
+	sort.Slice(aids, func(i, j int) bool { return bytes.Compare(aids[i][:], aids[j][:]) < 0 })
+	for _, id := range aids {
+		a := u.assets[id]
+		buf = append(buf, a.AssetID[:]...)
+		buf = append(buf, a.CreatorPubKey[:]...)
+		buf = append(buf, a.IssuerPubKey[:]...)
+		binary.LittleEndian.PutUint64(tmp8[:], a.Supply)
+		buf = append(buf, tmp8[:]...)
+		binary.LittleEndian.PutUint64(tmp8[:], a.MaxSupply)
+		buf = append(buf, tmp8[:]...)
+		if a.AuthActive {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
+	}
 	return crypto.TaggedHash(crypto.DomainTag(networkID, version, "utxostate"), buf)
 }
 

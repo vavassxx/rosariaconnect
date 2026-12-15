@@ -91,7 +91,8 @@ class SettingsFragment : Fragment() {
 
         val (notifCard, notifBox) = Theme.sectionCard(ctx)
         val unread = repo.notifications.unreadCount()
-        notifBox.addView(Theme.heading(ctx, "Notifications ($unread unread)"))
+        val notifHeading = Theme.heading(ctx, "Notifications ($unread unread)")
+        notifBox.addView(notifHeading)
         val notifList = repo.notifications.list()
         val notifText = if (notifList.isEmpty()) {
             "No notifications yet."
@@ -102,7 +103,8 @@ class SettingsFragment : Fragment() {
         notifBox.addView(notifView)
         notifBox.addView(Theme.secondaryButton(ctx, "Mark All Read", Theme.Primary) {
             repo.notifications.markAllRead()
-            notifView.text = notifList.take(8).joinToString("\n") { "[${it.time}] ${it.title}: ${it.body}" }.ifEmpty { "No notifications yet." }
+            notifHeading.text = "Notifications (0 unread)"
+            notifView.text = repo.notifications.list().take(8).joinToString("\n") { "[${it.time}] ${it.title}: ${it.body}" }.ifEmpty { "No notifications yet." }
         }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(8) })
         root.addView(notifCard)
 
