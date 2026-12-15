@@ -10,8 +10,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -41,8 +41,8 @@ jobs:
           - goos: darwin
             goarch: arm64
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -56,7 +56,7 @@ jobs:
           go build -trimpath -o "dist/rosariad-${GOOS}-${GOARCH}" ./cmd/rosariad
           go build -trimpath -o "dist/rosaria-wallet-${GOOS}-${GOARCH}" ./cmd/rosaria-wallet
           go build -trimpath -o "dist/rosaria-tui-${GOOS}-${GOARCH}" ./cmd/rosaria-tui
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: rosariaconnect-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/
@@ -65,8 +65,8 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -80,11 +80,11 @@ jobs:
           go build -ldflags="-checklinkname=0" -o dist/rosariad-android-arm64 ./cmd/rosariad
           go build -ldflags="-checklinkname=0" -o dist/rosaria-wallet-android-arm64 ./cmd/rosaria-wallet
           go build ./pkg/mobile
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.0.12077973
       - name: Install gomobile
@@ -98,7 +98,7 @@ jobs:
           mkdir -p dist clients/android/app/libs
           gomobile bind -v -ldflags="-checklinkname=0" -javapkg=com.rosariaconnect -target=android/arm64 -androidapi 26 -o clients/android/app/libs/rosaria-mobile.aar ./pkg/mobile
           cp clients/android/app/libs/rosaria-mobile.aar dist/rosaria-mobile.aar
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.9"
       - name: Build Android APK
@@ -120,7 +120,7 @@ jobs:
             gradle -p clients/android assembleDebug --no-daemon
             cp clients/android/app/build/outputs/apk/debug/app-debug.apk dist/rosaria-wallet-android-debug.apk
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: rosariaconnect-android
           path: dist/
@@ -129,8 +129,8 @@ jobs:
     needs: test
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -152,7 +152,7 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/RosariaConnect.app Payload/
           zip -qr ../../dist/RosariaConnect-ios-unsigned.ipa Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: rosariaconnect-ios-ipa
           path: dist/RosariaConnect-ios-unsigned.ipa

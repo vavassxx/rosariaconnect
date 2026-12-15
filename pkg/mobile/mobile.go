@@ -4,14 +4,17 @@ package mobile
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/vavassxx/rosariaconnect/internal/api"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
@@ -390,10 +393,13 @@ func SignChallengeJSON(backupJSON []byte, passphrase, challenge string) (string,
 }
 
 type nodeRelayHandle struct {
-	cancel context.CancelFunc
-	store  *storage.Store
-	p2p    *p2p.Node
-	relay  *messenger.Node
+	cancel   context.CancelFunc
+	store    *storage.Store
+	p2p      *p2p.Node
+	relay    *messenger.Node
+	apiSrv   *api.Server
+	rpcAddr  string
+	rpcToken string
 }
 
 var (
@@ -401,11 +407,24 @@ var (
 	activeNode *nodeRelayHandle
 )
 
-// StartNodeAndRelay starts a persistent L1 P2P full node and an E2EE messenger relay
-// with configurable listen addresses, bootstrap peers, LAN discovery, NAT port mapping, and pruning.
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// StartNodeAndRelay starts a persistent L1 P2P full node, an E2EE messenger relay,
+// and an optional Core API HTTP/WS server with configurable listen addresses,
+// bootstrap peers, LAN discovery, NAT port mapping, and pruning.
 func StartNodeAndRelay(
 	backupJSON []byte,
-	passphrase, chainDBPath, listenP2P, listenRelay, bootstrapCSV string,
+	passphrase, chainDBPath, listenP2P, listenRelay, listenRPC, rpcToken, bootstrapCSV string,
 	enableLAN, enableNAT bool,
 	pruneKeep int64,
 ) (string, error) {
@@ -441,6 +460,17 @@ func StartNodeAndRelay(
 	if strings.TrimSpace(listenRelay) == "" {
 		listenRelay = "/ip4/0.0.0.0/tcp/19888"
 	}
+	listenRPC = strings.TrimSpace(listenRPC)
+	rpcToken = strings.TrimSpace(rpcToken)
+	if listenRPC != "" && !isLoopbackListen(listenRPC) && rpcToken == "" {
+		var tok [16]byte
+		if _, err := rand.Read(tok[:]); err != nil {
+			_ = st.Close()
+			return "", err
+		}
+		rpcToken = hex.EncodeToString(tok[:])
+	}
+
 	var peers []string
 	for _, s := range strings.Split(bootstrapCSV, ",") {
 		if t := strings.TrimSpace(s); t != "" {
@@ -478,16 +508,45 @@ func StartNodeAndRelay(
 		return "", err
 	}
 
+	var apiSrv *api.Server
+	var boundRPC string
+	if listenRPC != "" {
+		apiSrv, err = api.NewServer(api.Config{
+			ListenAddr: listenRPC,
+			AuthToken:  rpcToken,
+			NetworkID:  netID,
+			AllowWrite: true,
+		}, st, pool, p2pNode)
+		if err != nil {
+			_ = relayNode.Close()
+			_ = p2pNode.Close()
+			cancel()
+			_ = st.Close()
+			return "", err
+		}
+		if err := apiSrv.Start(); err != nil {
+			_ = relayNode.Close()
+			_ = p2pNode.Close()
+			cancel()
+			_ = st.Close()
+			return "", err
+		}
+		boundRPC = apiSrv.Addr()
+	}
+
 	activeNode = &nodeRelayHandle{
-		cancel: cancel,
-		store:  st,
-		p2p:    p2pNode,
-		relay:  relayNode,
+		cancel:   cancel,
+		store:    st,
+		p2p:      p2pNode,
+		relay:    relayNode,
+		apiSrv:   apiSrv,
+		rpcAddr:  boundRPC,
+		rpcToken: rpcToken,
 	}
 	return nodeRelayStatusLocked(), nil
 }
 
-// StopNodeAndRelay stops the active full node and messenger relay if running.
+// StopNodeAndRelay stops the active full node, Core API server, and messenger relay if running.
 func StopNodeAndRelay() error {
 	nodeMu.Lock()
 	h := activeNode
@@ -495,6 +554,9 @@ func StopNodeAndRelay() error {
 	nodeMu.Unlock()
 	if h == nil {
 		return nil
+	}
+	if h.apiSrv != nil {
+		_ = h.apiSrv.Close(context.Background())
 	}
 	h.cancel()
 	if h.relay != nil {
@@ -526,6 +588,8 @@ func nodeRelayStatusLocked() string {
 		"running":         true,
 		"p2p_addrs":       activeNode.p2p.Addrs(),
 		"relay_addrs":     activeNode.relay.Addrs(),
+		"rpc_addr":        activeNode.rpcAddr,
+		"rpc_token":       activeNode.rpcToken,
 		"peers_count":     m.PeersCount,
 		"tip_height":      m.TipHeight,
 		"utxo_count":      m.UTXOCount,

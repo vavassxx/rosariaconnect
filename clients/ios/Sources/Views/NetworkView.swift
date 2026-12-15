@@ -65,10 +65,10 @@ struct NetworkView: View {
                     }
 
                     GlassCard(alt: true) {
-                        Text("Full Node + Relay (Keep-Awake)")
+                        Text("Full Node + Relay + Core API")
                             .font(.headline)
                             .foregroundColor(Theme.textPrimary)
-                        Text("Runs L1 P2P + E2EE relay on local Wi-Fi while screen stays awake.")
+                        Text("Runs L1 P2P, E2EE relay, and Core API HTTP/WS server on local Wi-Fi while screen stays awake.")
                             .font(.caption)
                             .foregroundColor(Theme.textSecondary)
 
@@ -76,6 +76,12 @@ struct NetworkView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.caption, design: .monospaced))
                         TextField("Relay Listen (/ip4/0.0.0.0/tcp/19888)", text: $repo.nodeListenRelay)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                        TextField("Core API Listen (0.0.0.0:19778, empty = off)", text: $repo.nodeListenRPC)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                        TextField("Core API Token (auto if empty on 0.0.0.0)", text: $repo.nodeRPCToken)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.caption, design: .monospaced))
                         TextField("Bootstrap Multiaddr(s), comma-separated", text: $repo.nodeBootstrap)

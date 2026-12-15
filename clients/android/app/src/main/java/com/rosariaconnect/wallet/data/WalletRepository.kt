@@ -47,6 +47,8 @@ class WalletRepository(private val ctx: Context) {
         private const val KEY_NET_ID = "network_id"
         private const val KEY_NODE_P2P = "node_listen_p2p"
         private const val KEY_NODE_RELAY = "node_listen_relay"
+        private const val KEY_NODE_RPC = "node_listen_rpc"
+        private const val KEY_NODE_RPC_TOKEN = "node_rpc_token"
         private const val KEY_NODE_BOOT = "node_bootstrap"
         private const val KEY_NODE_LAN = "node_enable_lan"
         private const val KEY_NODE_NAT = "node_enable_nat"
@@ -115,6 +117,14 @@ class WalletRepository(private val ctx: Context) {
     var nodeListenRelay: String
         get() = prefs.getString(KEY_NODE_RELAY, "/ip4/0.0.0.0/tcp/19888") ?: "/ip4/0.0.0.0/tcp/19888"
         set(v) = prefs.edit().putString(KEY_NODE_RELAY, v.trim()).apply()
+
+    var nodeListenRPC: String
+        get() = prefs.getString(KEY_NODE_RPC, "0.0.0.0:19778") ?: "0.0.0.0:19778"
+        set(v) = prefs.edit().putString(KEY_NODE_RPC, v.trim()).apply()
+
+    var nodeRPCToken: String
+        get() = prefs.getString(KEY_NODE_RPC_TOKEN, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_NODE_RPC_TOKEN, v.trim()).apply()
 
     var nodeBootstrap: String
         get() = prefs.getString(KEY_NODE_BOOT, "") ?: ""
@@ -313,6 +323,8 @@ class WalletRepository(private val ctx: Context) {
             putExtra(NodeForegroundService.EXTRA_DB, chainDbFile().absolutePath)
             putExtra(NodeForegroundService.EXTRA_LISTEN_P2P, nodeListenP2P)
             putExtra(NodeForegroundService.EXTRA_LISTEN_RELAY, nodeListenRelay)
+            putExtra(NodeForegroundService.EXTRA_LISTEN_RPC, nodeListenRPC)
+            putExtra(NodeForegroundService.EXTRA_RPC_TOKEN, nodeRPCToken)
             putExtra(NodeForegroundService.EXTRA_BOOTSTRAP, nodeBootstrap)
             putExtra(NodeForegroundService.EXTRA_ENABLE_LAN, nodeEnableLAN)
             putExtra(NodeForegroundService.EXTRA_ENABLE_NAT, nodeEnableNAT)

@@ -27,6 +27,8 @@ class NodeForegroundService : Service() {
         const val EXTRA_DB = "db"
         const val EXTRA_LISTEN_P2P = "listen_p2p"
         const val EXTRA_LISTEN_RELAY = "listen_relay"
+        const val EXTRA_LISTEN_RPC = "listen_rpc"
+        const val EXTRA_RPC_TOKEN = "rpc_token"
         const val EXTRA_BOOTSTRAP = "bootstrap"
         const val EXTRA_ENABLE_LAN = "enable_lan"
         const val EXTRA_ENABLE_NAT = "enable_nat"
@@ -60,6 +62,8 @@ class NodeForegroundService : Service() {
         val db = intent?.getStringExtra(EXTRA_DB)
         val listenP2P = intent?.getStringExtra(EXTRA_LISTEN_P2P).orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19777" }
         val listenRelay = intent?.getStringExtra(EXTRA_LISTEN_RELAY).orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19888" }
+        val listenRPC = intent?.getStringExtra(EXTRA_LISTEN_RPC).orEmpty()
+        val rpcToken = intent?.getStringExtra(EXTRA_RPC_TOKEN).orEmpty()
         val bootstrap = intent?.getStringExtra(EXTRA_BOOTSTRAP).orEmpty()
         val enableLAN = intent?.getBooleanExtra(EXTRA_ENABLE_LAN, true) ?: true
         val enableNAT = intent?.getBooleanExtra(EXTRA_ENABLE_NAT, true) ?: true
@@ -74,12 +78,14 @@ class NodeForegroundService : Service() {
                         db,
                         listenP2P,
                         listenRelay,
+                        listenRPC,
+                        rpcToken,
                         bootstrap,
                         enableLAN,
                         enableNAT,
                         pruneKeep
                     )
-                    updateNotification("Node + Relay active (Keep-Awake)")
+                    updateNotification("Node + Relay + Core API active (Keep-Awake)")
                 } catch (t: Throwable) {
                     updateNotification("Node error: ${t.message}")
                 }

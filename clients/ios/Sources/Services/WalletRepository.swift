@@ -39,6 +39,12 @@ final class WalletRepository: ObservableObject {
     @Published var nodeListenRelay: String {
         didSet { UserDefaults.standard.set(nodeListenRelay.trimmingCharacters(in: .whitespaces), forKey: "node_listen_relay") }
     }
+    @Published var nodeListenRPC: String {
+        didSet { UserDefaults.standard.set(nodeListenRPC.trimmingCharacters(in: .whitespaces), forKey: "node_listen_rpc") }
+    }
+    @Published var nodeRPCToken: String {
+        didSet { UserDefaults.standard.set(nodeRPCToken.trimmingCharacters(in: .whitespaces), forKey: "node_rpc_token") }
+    }
     @Published var nodeBootstrap: String {
         didSet { UserDefaults.standard.set(nodeBootstrap.trimmingCharacters(in: .whitespaces), forKey: "node_bootstrap") }
     }
@@ -66,6 +72,8 @@ final class WalletRepository: ObservableObject {
         self.preferredNetworkId = (nid == Int(Self.netMainnet) || nid == Int(Self.netDevnet) || nid == Int(Self.netRegtest)) ? Int64(nid) : Self.netDevnet
         self.nodeListenP2P = d.string(forKey: "node_listen_p2p") ?? "/ip4/0.0.0.0/tcp/19777"
         self.nodeListenRelay = d.string(forKey: "node_listen_relay") ?? "/ip4/0.0.0.0/tcp/19888"
+        self.nodeListenRPC = d.string(forKey: "node_listen_rpc") ?? "0.0.0.0:19778"
+        self.nodeRPCToken = d.string(forKey: "node_rpc_token") ?? ""
         self.nodeBootstrap = d.string(forKey: "node_bootstrap") ?? ""
         self.nodeEnableLAN = (d.object(forKey: "node_enable_lan") as? Bool) ?? true
         self.nodeEnableNAT = (d.object(forKey: "node_enable_nat") as? Bool) ?? true
@@ -254,6 +262,8 @@ final class WalletRepository: ObservableObject {
                 chainDbFile().path,
                 p2p,
                 relay,
+                nodeListenRPC,
+                nodeRPCToken,
                 nodeBootstrap,
                 nodeEnableLAN,
                 nodeEnableNAT,

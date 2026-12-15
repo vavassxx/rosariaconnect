@@ -79,14 +79,17 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected mobile inbox: %s (err=%v)", inboxJSON, err)
 	}
 
-	// Start full node + relay, verify status, and stop cleanly.
-	statusJSON, err := StartNodeAndRelay(bk, "android-pass", dbPath, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0", "", false, false, 0)
+	// Start full node + relay + Core API server, verify status and live RPC, and stop cleanly.
+	statusJSON, err := StartNodeAndRelay(bk, "android-pass", dbPath, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0", "127.0.0.1:0", "", "", false, false, 0)
 	if err != nil {
 		t.Fatalf("StartNodeAndRelay: %v", err)
 	}
 	var stView map[string]any
-	if err := json.Unmarshal([]byte(statusJSON), &stView); err != nil || stView["running"] != true {
-		t.Fatalf("unexpected node+relay status: %s (err=%v)", statusJSON, err)
+	if err := json.Unmarshal([]byte(statusJSON), &stView); err != nil || stView["running"] != true || stView["rpc_addr"] == "" {
+		t.Fatalf("unexpected node+relay+api status: %s (err=%v)", statusJSON, err)
+	}
+	if info, err := RemoteNetworkInfoJSON("http://"+stView["rpc_addr"].(string), ""); err != nil || len(info) == 0 {
+		t.Fatalf("embedded Core API unreachable: %v", err)
 	}
 	if err := StopNodeAndRelay(); err != nil {
 		t.Fatalf("StopNodeAndRelay: %v", err)

@@ -97,19 +97,21 @@ class NetworkFragment : Fragment() {
         }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
         root.addView(rpcCard)
 
-        // Embedded Full Node + Messenger Relay (Configurable + Keep-Awake)
+        // Embedded Full Node + Messenger Relay + Core API (Configurable + Keep-Awake)
         val (embCard, embBox) = Theme.sectionCard(ctx, alt = true)
-        embBox.addView(Theme.heading(ctx, "Full Node + Relay (Keep-Awake)"))
+        embBox.addView(Theme.heading(ctx, "Full Node + Relay + Core API"))
         embBox.addView(
             Theme.caption(
                 ctx,
-                "Configure and run an L1 P2P node + E2EE relay in a foreground Keep-Awake service.",
+                "Configure and run an L1 P2P node, E2EE relay, and Core API HTTP/WS server in a foreground Keep-Awake service.",
                 Theme.TextSecondary,
                 12f
             ).apply { setPadding(0, 0, 0, ctx.dp(8)) }
         )
         val (p2pTil, p2pEdit) = Theme.inputField(ctx, "P2P Listen Multiaddr", initial = repo.nodeListenP2P)
         val (relTil, relEdit) = Theme.inputField(ctx, "Relay Listen Multiaddr", initial = repo.nodeListenRelay)
+        val (rpcListenTil, rpcListenEdit) = Theme.inputField(ctx, "Core API Listen (empty = off)", initial = repo.nodeListenRPC)
+        val (rpcTokTil, rpcTokEdit) = Theme.inputField(ctx, "Core API Token (auto if empty on 0.0.0.0)", initial = repo.nodeRPCToken)
         val (bootTil, bootEdit) = Theme.inputField(ctx, "Bootstrap Multiaddr(s) (optional)", initial = repo.nodeBootstrap)
         val (pruneTil, pruneEdit) = Theme.inputField(ctx, "Prune Keep Blocks (0 = archive)", initial = repo.nodePruneKeep.toString(), numeric = true)
         val lanSwitch = SwitchMaterial(ctx).apply {
@@ -124,6 +126,8 @@ class NetworkFragment : Fragment() {
         }
         embBox.addView(p2pTil)
         embBox.addView(relTil)
+        embBox.addView(rpcListenTil)
+        embBox.addView(rpcTokTil)
         embBox.addView(bootTil)
         embBox.addView(pruneTil)
         embBox.addView(lanSwitch)
@@ -131,15 +135,17 @@ class NetworkFragment : Fragment() {
         embeddedNodeView = Theme.monoBadge(ctx, "Status: STOPPED").apply {
             setOnClickListener {
                 val txt = text?.toString().orEmpty()
-                if (txt.contains("/p2p/")) Theme.copyToClipboard(ctx, "Node/Relay Info", txt)
+                if (txt.contains("/p2p/") || txt.contains("RPC:")) Theme.copyToClipboard(ctx, "Node/Relay/API Info", txt)
             }
         }
         embBox.addView(embeddedNodeView)
 
-        val startBtn = Theme.primaryButton(ctx, "Start Node + Relay") {
+        val startBtn = Theme.primaryButton(ctx, "Start Node + API") {
             try {
                 repo.nodeListenP2P = p2pEdit.text?.toString().orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19777" }
                 repo.nodeListenRelay = relEdit.text?.toString().orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19888" }
+                repo.nodeListenRPC = rpcListenEdit.text?.toString().orEmpty()
+                repo.nodeRPCToken = rpcTokEdit.text?.toString().orEmpty()
                 repo.nodeBootstrap = bootEdit.text?.toString().orEmpty()
                 repo.nodePruneKeep = pruneEdit.text?.toString()?.toLongOrNull() ?: 0L
                 repo.nodeEnableLAN = lanSwitch.isChecked
@@ -175,11 +181,15 @@ class NetworkFragment : Fragment() {
                 }
                 val p2p = st.optJSONArray("p2p_addrs")?.optString(0).orEmpty()
                 val relay = st.optJSONArray("relay_addrs")?.optString(0).orEmpty()
+                val rpc = st.optString("rpc_addr", "")
+                val tok = st.optString("rpc_token", "")
                 val peers = st.optInt("peers_count", 0)
                 val height = st.optLong("tip_height", 0L)
                 embeddedNodeView.text =
                     "Status: RUNNING (Keep-Awake)\n" +
                     "Tip: #$height • Peers: $peers\n" +
+                    "Core API: ${rpc.ifBlank { "disabled" }}\n" +
+                    (if (tok.isNotBlank()) "API Token: $tok\n" else "") +
                     "P2P: $p2p\n" +
                     "Relay: $relay\n(tap to copy)"
             },
