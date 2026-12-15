@@ -6,3 +6,6 @@
 *.db-shm
 /data/
 sdk/rust/target/
+*.keystore
+*.jks
+*.p12

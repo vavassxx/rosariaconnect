@@ -11,13 +11,34 @@ android {
         applicationId = "com.rosariaconnect.wallet"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
+        versionCode = (System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1).coerceAtLeast(1)
         versionName = "0.1.0-devnet"
+    }
+
+    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+    val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
+    val ksAlias = System.getenv("ANDROID_KEY_ALIAS").orEmpty()
+    val ksKeyPass = System.getenv("ANDROID_KEY_PASSWORD").orEmpty()
+    val hasReleaseSigning = ksPath.isNotEmpty() && file(ksPath).exists() && ksPass.isNotEmpty() && ksAlias.isNotEmpty()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass.ifEmpty { ksPass }
+                storeType = "PKCS12"
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

@@ -101,10 +101,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Build Android Debug APK
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
-          gradle -p clients/android assembleDebug --no-daemon
-          cp clients/android/app/build/outputs/apk/debug/app-debug.apk dist/rosaria-wallet-android-debug.apk
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/rosaria-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            chmod 600 "$ANDROID_KEYSTORE_PATH"
+            gradle -p clients/android assembleRelease --no-daemon
+            cp clients/android/app/build/outputs/apk/release/app-release.apk dist/rosaria-wallet-android.apk
+            rm -f "$ANDROID_KEYSTORE_PATH"
+          else
+            gradle -p clients/android assembleDebug --no-daemon
+            cp clients/android/app/build/outputs/apk/debug/app-debug.apk dist/rosaria-wallet-android-debug.apk
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: rosariaconnect-android
