@@ -451,12 +451,17 @@ final class WalletRepository: ObservableObject {
             let fee: Int64
             if link.fee > 0 {
                 fee = link.fee
-            } else if !rpcUrl.isEmpty,
-                      let est = try? callGo({ MobileRemoteEstimateFee(rpcUrl, rpcToken, 500, $0) }),
-                      est > 0 {
-                fee = max(est, 500_000)
             } else {
-                fee = 500_000
+                var est: Int64 = 0
+                var fErr: NSError?
+                if !rpcUrl.isEmpty,
+                   MobileRemoteEstimateFee(rpcUrl, rpcToken, 500, &est, &fErr),
+                   fErr == nil,
+                   est > 0 {
+                    fee = max(est, 500_000)
+                } else {
+                    fee = 500_000
+                }
             }
             let txHex: String
             if !rpcUrl.isEmpty,
