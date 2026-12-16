@@ -22,6 +22,8 @@ class NodeForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.rosariaconnect.wallet.ACTION_START_NODE"
         const val ACTION_STOP = "com.rosariaconnect.wallet.ACTION_STOP_NODE"
+        const val ACTION_START_MINER = "com.rosariaconnect.wallet.ACTION_START_MINER"
+        const val ACTION_STOP_MINER = "com.rosariaconnect.wallet.ACTION_STOP_MINER"
         const val EXTRA_BACKUP = "backup"
         const val EXTRA_PASS = "pass"
         const val EXTRA_DB = "db"
@@ -33,6 +35,7 @@ class NodeForegroundService : Service() {
         const val EXTRA_ENABLE_LAN = "enable_lan"
         const val EXTRA_ENABLE_NAT = "enable_nat"
         const val EXTRA_PRUNE_KEEP = "prune_keep"
+        const val EXTRA_MINER_THREADS = "miner_threads"
 
         private const val CHANNEL_ID = "rosaria_node_service"
         private const val NOTIF_ID = 2001
@@ -49,9 +52,47 @@ class NodeForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopNodeAndService()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopNodeAndService()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_MINER -> {
+                executor.execute {
+                    try {
+                        Mobile.stopBackgroundMiner()
+                        val nodeRunning = org.json.JSONObject(Mobile.nodeAndRelayStatusJSON()).optBoolean("running", false)
+                        if (nodeRunning) {
+                            updateNotification("Node + Relay + Core API active (Keep-Awake)")
+                        } else {
+                            releaseWakeLock()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_START_MINER -> {
+                promoteToForeground("Starting background CPU miner (Keep-Awake)...")
+                acquireWakeLock()
+                val backup = intent.getByteArrayExtra(EXTRA_BACKUP)
+                val pass = intent.getStringExtra(EXTRA_PASS)
+                val db = intent.getStringExtra(EXTRA_DB)
+                val threads = intent.getLongExtra(EXTRA_MINER_THREADS, 1L).coerceIn(1L, 8L)
+                if (backup != null && pass != null && db != null) {
+                    executor.execute {
+                        try {
+                            Mobile.startBackgroundMiner(backup, pass, db, threads)
+                            updateNotification("Background CPU Miner active ($threads thread(s), Keep-Awake)")
+                        } catch (t: Throwable) {
+                            updateNotification("Miner error: ${t.message}")
+                        }
+                    }
+                }
+                return START_STICKY
+            }
         }
 
         promoteToForeground("Starting P2P Node + E2EE Relay (NAT traversal)...")
@@ -97,6 +138,7 @@ class NodeForegroundService : Service() {
     override fun onDestroy() {
         executor.execute {
             try {
+                Mobile.stopBackgroundMiner()
                 Mobile.stopNodeAndRelay()
             } catch (_: Throwable) {
             }

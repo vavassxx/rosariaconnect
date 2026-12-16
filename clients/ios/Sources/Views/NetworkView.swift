@@ -2,37 +2,54 @@ import SwiftUI
 
 struct NetworkView: View {
     @EnvironmentObject var repo: WalletRepository
-    @State private var mineOutput = "Idle — ready to mine"
+    @State private var mineOutput = "Miner: STOPPED"
     @State private var nodeOutput = "Not queried yet"
     @State private var embeddedOutput = "Status: STOPPED"
+    private let minerTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
                     GlassCard(alt: true) {
-                        Text("CPU Mining (\(repo.networkLabel()))")
+                        Text("Background CPU Miner (\(repo.networkLabel()))")
                             .font(.headline)
+                            .foregroundColor(Theme.textPrimary)
+                        Text("Continuous mining while screen stays awake (auto-broadcasts via P2P if node is running).")
+                            .font(.caption)
+                            .foregroundColor(Theme.textSecondary)
+                        Stepper("Threads: \(repo.minerThreads)", value: $repo.minerThreads, in: 1...8)
+                            .font(.subheadline)
                             .foregroundColor(Theme.textPrimary)
                         Text(mineOutput)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(Theme.textSecondary)
-                        Button {
-                            mineOutput = "Mining block..."
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                do {
-                                    let res = try repo.mineBlock()
-                                    DispatchQueue.main.async { mineOutput = res }
-                                } catch {
-                                    DispatchQueue.main.async { mineOutput = error.localizedDescription }
+                        HStack(spacing: 10) {
+                            Button {
+                                mineOutput = "Starting background miner..."
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    do {
+                                        let res = try repo.startBackgroundMiner()
+                                        DispatchQueue.main.async { mineOutput = formatMinerStatus(res) }
+                                    } catch {
+                                        DispatchQueue.main.async { mineOutput = error.localizedDescription }
+                                    }
+                                }
+                            } label: {
+                                Label("Start Mining", systemImage: "play.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+
+                            Button("Stop") {
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    repo.stopBackgroundMiner()
+                                    DispatchQueue.main.async { mineOutput = "Miner: STOPPED" }
                                 }
                             }
-                        } label: {
-                            Label("Mine Next Block", systemImage: "hammer.fill")
-                                .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+                            .tint(Theme.danger)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.accent)
                     }
 
                     GlassCard {
@@ -151,6 +168,26 @@ struct NetworkView: View {
             }
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("Network")
+            .onReceive(minerTimer) { _ in
+                DispatchQueue.global(qos: .utility).async {
+                    if let raw = try? repo.minerStatus() {
+                        DispatchQueue.main.async { mineOutput = formatMinerStatus(raw) }
+                    }
+                }
+            }
         }
+    }
+
+    private func formatMinerStatus(_ raw: String) -> String {
+        guard let d = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]),
+              (d["running"] as? Bool) == true else {
+            return "Miner: STOPPED"
+        }
+        let thr = (d["threads"] as? NSNumber)?.intValue ?? 1
+        let cnt = (d["blocks_mined"] as? NSNumber)?.int64Value ?? 0
+        let h = (d["last_height"] as? NSNumber)?.int64Value ?? 0
+        let ms = (d["last_elapsed_ms"] as? NSNumber)?.int64Value ?? 0
+        let bal = (d["balance"] as? NSNumber)?.int64Value ?? 0
+        return "Miner: RUNNING (\(thr) thread(s))\nBlocks: \(cnt) • Last: #\(h) (\(ms)ms)\nBalance: \(Theme.formatRsria(bal))"
     }
 }

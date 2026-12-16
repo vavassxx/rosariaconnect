@@ -23,6 +23,13 @@ class NetworkFragment : Fragment() {
     private lateinit var mineResultView: TextView
     private lateinit var nodeStatusView: TextView
     private lateinit var embeddedNodeView: TextView
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!isAdded) return
+            refreshMinerStatus()
+            mineResultView.postDelayed(this, 3000L)
+        }
+    }
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         val ctx = requireContext()
@@ -35,36 +42,37 @@ class NetworkFragment : Fragment() {
         }
         scroll.addView(root)
 
-        // CPU Mining Card
+        // Background Continuous CPU Miner Card
         val (mineCard, mineBox) = Theme.sectionCard(ctx, alt = true)
-        mineBox.addView(Theme.heading(ctx, "CPU Mining (${repo.networkLabel()})"))
+        mineBox.addView(Theme.heading(ctx, "Background CPU Miner (${repo.networkLabel()})"))
         mineBox.addView(
             Theme.caption(
                 ctx,
-                "Mines the next block on local chain DB (1 thread, 2 ms thermal throttle).",
+                "Runs continuous mining in a foreground Keep-Awake service (auto-broadcasts via P2P when embedded node is active).",
                 Theme.TextSecondary,
                 13f
-            ).apply { setPadding(0, 0, 0, ctx.dp(12)) }
+            ).apply { setPadding(0, 0, 0, ctx.dp(10)) }
         )
-        mineResultView = Theme.monoBadge(ctx, "Idle — ready to mine")
+        val (thrTil, thrEdit) = Theme.inputField(ctx, "Mining Threads (1–8)", initial = repo.minerThreads.toString(), numeric = true)
+        mineBox.addView(thrTil)
+        mineResultView = Theme.monoBadge(ctx, "Miner: STOPPED")
         mineBox.addView(mineResultView)
-        mineBox.addView(Theme.primaryButton(ctx, "Mine Next Block") {
-            mineResultView.text = "Mining block..."
-            repo.runAsync(
-                work = { repo.mineBlock() },
-                onSuccess = { res ->
-                    val h = res.optLong("height")
-                    val ms = res.optLong("elapsed_ms")
-                    val bal = Theme.formatRsria(res.optLong("balance"))
-                    val hash = res.optString("hash").take(16)
-                    mineResultView.text = "Block #$h mined in ${ms}ms\nHash: $hash...\nBalance: $bal"
-                },
-                onError = {
-                    mineResultView.text = "Mining failed: ${it.message}"
-                    Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show()
-                }
-            )
-        }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
+
+        val startMineBtn = Theme.primaryButton(ctx, "Start Background Mining") {
+            try {
+                repo.minerThreads = (thrEdit.text?.toString()?.toLongOrNull() ?: 1L).coerceIn(1L, 8L)
+                repo.startBackgroundMinerService()
+                mineResultView.text = "Starting background miner (${repo.minerThreads} thread(s))..."
+                mineResultView.postDelayed({ refreshMinerStatus() }, 800L)
+            } catch (e: Exception) {
+                Toast.makeText(ctx, e.message, Toast.LENGTH_LONG).show()
+            }
+        }
+        val stopMineBtn = Theme.secondaryButton(ctx, "Stop Miner", Theme.Danger) {
+            repo.stopBackgroundMinerService()
+            mineResultView.postDelayed({ refreshMinerStatus() }, 400L)
+        }
+        mineBox.addView(Theme.rowButtons(ctx, startMineBtn, stopMineBtn))
         root.addView(mineCard)
 
         // Remote Core API Node Card
@@ -168,7 +176,38 @@ class NetworkFragment : Fragment() {
         root.addView(embCard)
 
         refreshEmbeddedStatus()
+        refreshMinerStatus()
+        mineResultView.postDelayed(pollRunnable, 3000L)
         return scroll
+    }
+
+    override fun onDestroyView() {
+        mineResultView.removeCallbacks(pollRunnable)
+        super.onDestroyView()
+    }
+
+    private fun refreshMinerStatus() {
+        repo.runAsync(
+            work = { repo.minerStatus() },
+            onSuccess = { st ->
+                if (!st.optBoolean("running", false)) {
+                    mineResultView.text = "Miner: STOPPED"
+                    return@runAsync
+                }
+                val thr = st.optInt("threads", 1)
+                val cnt = st.optLong("blocks_mined", 0L)
+                val h = st.optLong("last_height", 0L)
+                val ms = st.optLong("last_elapsed_ms", 0L)
+                val bal = Theme.formatRsria(st.optLong("balance", 0L))
+                val err = st.optString("last_error", "")
+                mineResultView.text =
+                    "Miner: RUNNING ($thr thread(s), Keep-Awake)\n" +
+                    "Blocks Mined: $cnt • Last Height: #$h (${ms}ms)\n" +
+                    "Balance: $bal" +
+                    (if (err.isNotBlank()) "\nLast error: $err" else "")
+            },
+            onError = { mineResultView.text = "Miner error: ${it.message}" }
+        )
     }
 
     private fun refreshEmbeddedStatus() {

@@ -53,6 +53,7 @@ class WalletRepository(private val ctx: Context) {
         private const val KEY_NODE_LAN = "node_enable_lan"
         private const val KEY_NODE_NAT = "node_enable_nat"
         private const val KEY_NODE_PRUNE = "node_prune_keep"
+        private const val KEY_MINER_THREADS = "miner_threads"
     }
 
     private val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -141,6 +142,10 @@ class WalletRepository(private val ctx: Context) {
     var nodePruneKeep: Long
         get() = prefs.getLong(KEY_NODE_PRUNE, 0L)
         set(v) = prefs.edit().putLong(KEY_NODE_PRUNE, v.coerceAtLeast(0L)).apply()
+
+    var minerThreads: Long
+        get() = prefs.getLong(KEY_MINER_THREADS, 1L).coerceIn(1L, 8L)
+        set(v) = prefs.edit().putLong(KEY_MINER_THREADS, v.coerceIn(1L, 8L)).apply()
 
     fun networkLabel(netId: Long = cachedSummary?.networkId ?: preferredNetworkId): String =
         when (netId) {
@@ -341,6 +346,39 @@ class WalletRepository(private val ctx: Context) {
         }
         ctx.startService(intent)
         addLog("Stopped Keep-Awake Node+Relay service")
+    }
+
+    fun startBackgroundMinerService() {
+        val pass = requirePass()
+        val intent = Intent(ctx, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_START_MINER
+            putExtra(NodeForegroundService.EXTRA_BACKUP, walletFile.readBytes())
+            putExtra(NodeForegroundService.EXTRA_PASS, pass)
+            putExtra(NodeForegroundService.EXTRA_DB, chainDbFile().absolutePath)
+            putExtra(NodeForegroundService.EXTRA_MINER_THREADS, minerThreads)
+        }
+        ContextCompat.startForegroundService(ctx, intent)
+        addLog("Started background CPU miner ($minerThreads thread(s))")
+        notifications.post("Background Miner Started", "Mining with $minerThreads thread(s) in Keep-Awake service")
+    }
+
+    fun stopBackgroundMinerService() {
+        val intent = Intent(ctx, NodeForegroundService::class.java).apply {
+            action = NodeForegroundService.ACTION_STOP_MINER
+        }
+        ctx.startService(intent)
+        addLog("Stopped background CPU miner")
+    }
+
+    fun minerStatus(): JSONObject {
+        val st = JSONObject(Mobile.minerStatusJSON())
+        if (st.optBoolean("running", false)) {
+            val bal = st.optLong("balance", -1L)
+            if (bal >= 0L) {
+                cachedSummary = cachedSummary?.copy(balance = bal)
+            }
+        }
+        return st
     }
 
     fun nodeRelayStatus(): JSONObject = JSONObject(Mobile.nodeAndRelayStatusJSON())

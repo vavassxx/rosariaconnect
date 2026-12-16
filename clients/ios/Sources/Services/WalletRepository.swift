@@ -57,6 +57,9 @@ final class WalletRepository: ObservableObject {
     @Published var nodePruneKeep: Int64 {
         didSet { UserDefaults.standard.set(max(0, nodePruneKeep), forKey: "node_prune_keep") }
     }
+    @Published var minerThreads: Int {
+        didSet { UserDefaults.standard.set(min(max(1, minerThreads), 8), forKey: "miner_threads") }
+    }
 
     let notifications = NotificationHelper()
     let biometrics = BiometricAuthHelper()
@@ -78,6 +81,8 @@ final class WalletRepository: ObservableObject {
         self.nodeEnableLAN = (d.object(forKey: "node_enable_lan") as? Bool) ?? true
         self.nodeEnableNAT = (d.object(forKey: "node_enable_nat") as? Bool) ?? true
         self.nodePruneKeep = max(0, Int64(d.integer(forKey: "node_prune_keep")))
+        let thr = d.integer(forKey: "miner_threads")
+        self.minerThreads = (thr >= 1 && thr <= 8) ? thr : 1
     }
 
     private var docsDir: URL {
@@ -281,6 +286,39 @@ final class WalletRepository: ObservableObject {
         MobileStopNodeAndRelay(&err)
         DispatchQueue.main.async { self.keepAwake = false }
         addLog("Stopped Node + Relay")
+    }
+
+    func startBackgroundMiner() throws -> String {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let thr = Int64(min(max(1, minerThreads), 8))
+        let resStr = try callGo {
+            MobileStartBackgroundMiner(backup, pass, chainDbFile().path, thr, $0)
+        }
+        DispatchQueue.main.async { self.keepAwake = true }
+        addLog("Started background CPU miner (\(thr) thread(s))")
+        notifications.post(title: "Background Miner Started", body: "Continuous mining active (\(thr) thread(s))")
+        return resStr
+    }
+
+    func stopBackgroundMiner() {
+        var err: NSError?
+        MobileStopBackgroundMiner(&err)
+        addLog("Stopped background CPU miner")
+    }
+
+    func minerStatus() throws -> String {
+        let resStr = try callGo { MobileMinerStatusJSON($0) }
+        if let dict = (try? JSONSerialization.jsonObject(with: Data(resStr.utf8)) as? [String: Any]),
+           (dict["running"] as? Bool) == true,
+           let bal = (dict["balance"] as? NSNumber)?.int64Value {
+            DispatchQueue.main.async {
+                if let cur = self.summary {
+                    self.summary = WalletSummary(address: cur.address, messengerPub: cur.messengerPub, networkId: cur.networkId, balance: bal, utxoCount: cur.utxoCount)
+                }
+            }
+        }
+        return resStr
     }
 
     func nodeRelayStatus() throws -> String {

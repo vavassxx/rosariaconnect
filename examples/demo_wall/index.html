@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rosaria Wall &amp; Block Oracle</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --card: #131924;
+      --card-alt: #182130;
+      --border: #243044;
+      --text: #eef3fb;
+      --muted: #8b9bb4;
+      --accent: #4cc9f0;
+      --accent2: #7b61ff;
+      --gold: #f5b942;
+      --ok: #3ddc97;
+      --danger: #ff5c77;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #162238 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 12px; border-radius: 999px; font-size: 0.82rem;
+      background: var(--card-alt); border: 1px solid var(--border); font-family: ui-monospace, monospace;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+    .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; margin-bottom: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px;
+    }
+    .card.alt { background: var(--card-alt); }
+    .card h2 { margin: 0 0 10px; font-size: 1.05rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; word-break: break-all; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    button, .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #071019; font-weight: 700; border: 0; border-radius: 10px;
+      padding: 9px 14px; cursor: pointer; text-decoration: none; font-size: 0.88rem;
+    }
+    button.sec, .btn.sec {
+      background: transparent; color: var(--accent); border: 1px solid var(--border);
+    }
+    button.gold, .btn.gold {
+      background: linear-gradient(135deg, #ffd166, var(--gold)); color: #1d1400;
+    }
+    input, textarea, select {
+      width: 100%; background: #0c111a; color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 9px 11px; font-size: 0.88rem; margin-bottom: 8px;
+    }
+    textarea { resize: vertical; min-height: 68px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .oracle-box {
+      padding: 14px; border-radius: 12px; background: #0c121d; border: 1px dashed var(--accent);
+      margin: 10px 0;
+    }
+    .roll { font-size: 2rem; font-weight: 800; color: var(--accent); }
+    .post {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px; margin-bottom: 10px;
+    }
+    .post.gold {
+      border-color: var(--gold);
+      background: linear-gradient(135deg, rgba(245,185,66,0.12), var(--card));
+    }
+    .post-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .post-body { font-size: 0.96rem; line-height: 1.45; margin: 6px 0 10px; white-space: pre-wrap; }
+    .stickers { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+    .stk {
+      background: #0c111a; border: 1px solid var(--border); color: var(--text);
+      padding: 5px 9px; border-radius: 8px; cursor: pointer; font-size: 1.05rem;
+    }
+    .stk.active { border-color: var(--accent); background: #16243a; }
+    .toast {
+      position: fixed; bottom: 18px; right: 18px; background: #18263b; color: var(--text);
+      border: 1px solid var(--accent); padding: 10px 14px; border-radius: 10px;
+      display: none; max-width: 340px; font-size: 0.86rem; z-index: 99;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>⚡ Rosaria Wall &amp; Block Oracle</h1>
+      <div class="sub">Живая демо-витрина RosariaConnect: <code>rosaria://sign</code>, <code>rosaria://pay</code> и Core API v1</div>
+    </div>
+    <div class="row">
+      <div class="pill"><span id="nodeDot" class="dot"></span><span id="nodeBadge">Подключение к ноде...</span></div>
+      <a id="connectNodeBtn" class="btn sec" href="#">Подключить ноду</a>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Wallet Auth Card -->
+    <div class="card alt">
+      <h2>1. Вход через кошелёк</h2>
+      <div id="loggedOutBox">
+        <p class="muted">Авторизация без паролей и баз данных — реальная Schnorr-подпись ключом кошелька.</p>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="genChallengeBtn">Создать rosaria://sign</button>
+          <button id="guestBtn" class="sec">Быстрый гостевой ключ</button>
+        </div>
+        <div id="challengeBox" class="hidden">
+          <div class="muted">Открой на телефоне или подпиши в кошельке:</div>
+          <div class="row" style="margin:6px 0;">
+            <a id="signDeepLink" class="btn" href="#">Открыть в RosariaConnect</a>
+            <button id="copySignUri" class="sec">Копировать URI</button>
+          </div>
+          <div id="challengeText" class="mono muted" style="margin-bottom:8px;"></div>
+          <input id="pubInput" placeholder="PubKey (66 hex) или JSON из кошелька">
+          <input id="sigInput" placeholder="Signature (128 hex)">
+          <button id="verifyBtn">Проверить подпись и войти</button>
+        </div>
+      </div>
+
+      <div id="loggedInBox" class="hidden">
+        <div style="font-size:1.1rem;font-weight:700;" id="meCallsign"></div>
+        <div class="mono muted" id="mePub" style="margin:4px 0 8px;"></div>
+        <div class="pill" id="meBalance" style="margin-bottom:10px;">Баланс: —</div>
+        <div class="row">
+          <button id="refreshMeBtn" class="sec">Обновить баланс</button>
+          <button id="logoutBtn" class="sec">Выйти</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Block Oracle Card -->
+    <div class="card">
+      <h2>2. Оракул последнего блока</h2>
+      <div class="muted">Детерминированный бросок удачи (0–100) и предсказание от реального хеша последнего блока. Новый блок = новый результат!</div>
+      <div class="oracle-box">
+        <div class="row" style="justify-content:space-between;">
+          <span class="roll" id="oracleRoll">--</span>
+          <span class="pill" id="oracleTier">...</span>
+        </div>
+        <div id="oracleFortune" style="margin-top:8px;font-size:0.95rem;">Загрузка предсказания...</div>
+        <div id="oracleMeta" class="mono muted" style="margin-top:8px;"></div>
+      </div>
+      <button id="refreshOracleBtn" class="sec">Пересчитать для текущего блока</button>
+    </div>
+  </div>
+
+  <!-- Post composer -->
+  <div class="card" style="margin-bottom:16px;">
+    <h2>3. Стена сообщений</h2>
+    <div class="stickers" id="stickerPicker">
+      <button type="button" class="stk active" data-s="🚀">🚀</button>
+      <button type="button" class="stk" data-s="⛏️">⛏️</button>
+      <button type="button" class="stk" data-s="💎">💎</button>
+      <button type="button" class="stk" data-s="🔥">🔥</button>
+      <button type="button" class="stk" data-s="🐱">🐱</button>
+      <button type="button" class="stk" data-s="⚡">⚡</button>
+      <button type="button" class="stk" data-s="🌈">🌈</button>
+      <button type="button" class="stk" data-s="🧠">🧠</button>
+    </div>
+    <textarea id="postText" maxlength="280" placeholder="Напиши что-нибудь для сети RosariaConnect (до 280 символов)..."></textarea>
+    <div class="row">
+      <button id="postBtn">Опубликовать на стене</button>
+      <span class="muted" id="postHint">Сначала войди через кошелёк или гостевой ключ.</span>
+    </div>
+  </div>
+
+  <!-- Wall Feed -->
+  <div id="wallFeed"></div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  token: localStorage.getItem('rosaria_wall_token') || '',
+  pubkey: '',
+  challenge: '',
+  signUri: '',
+  sticker: '🚀',
+  tipPubKey: '',
+};
+
+const $ = (id) => document.getElementById(id);
+
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function formatRsria(baseUnits) {
+  return (Number(baseUnits || 0) / 1e12).toFixed(4) + ' RSRIA';
+}
+
+async function loadStatus() {
+  try {
+    const res = await api('/api/status');
+    const n = res.node;
+    state.tipPubKey = n.tip_pubkey || '';
+    $('connectNodeBtn').href = res.connect_uri || '#';
+    if (n.online) {
+      $('nodeDot').classList.add('on');
+      $('nodeBadge').textContent = `Block #${n.tip_height} • Peers ${n.peers_count} • Net ${n.network_id}`;
+    } else {
+      $('nodeDot').classList.remove('on');
+      $('nodeBadge').textContent = `Нода офлайн (демо-режим)`;
+    }
+  } catch (e) {
+    $('nodeBadge').textContent = 'Ошибка статуса';
+  }
+}
+
+async function loadMe() {
+  if (!state.token) {
+    $('loggedOutBox').classList.remove('hidden');
+    $('loggedInBox').classList.add('hidden');
+    $('postHint').textContent = 'Сначала войди через кошелёк или гостевой ключ.';
+    return;
+  }
+  try {
+    const me = await api('/api/me');
+    state.pubkey = me.pubkey;
+    $('loggedOutBox').classList.add('hidden');
+    $('loggedInBox').classList.remove('hidden');
+    $('meCallsign').textContent = me.callsign + (me.demo_key ? ' (гостевой ключ)' : ' ✓ Wallet');
+    $('mePub').textContent = me.pubkey;
+    $('meBalance').textContent = `Баланс: ${formatRsria(me.balance)} (${me.utxo_count} UTXO)`;
+    $('postHint').textContent = 'Подпись проверена — можно писать на стене!';
+  } catch {
+    state.token = '';
+    localStorage.removeItem('rosaria_wall_token');
+    loadMe();
+  }
+}
+
+async function loadOracle() {
+  try {
+    const q = state.pubkey ? ('?pubkey=' + encodeURIComponent(state.pubkey)) : '';
+    const o = await api('/api/oracle' + q);
+    $('oracleRoll').textContent = o.roll + ' / 100';
+    $('oracleTier').textContent = o.tier;
+    $('oracleFortune').textContent = o.fortune;
+    $('oracleMeta').textContent = (o.seeded_live ? `Live Block #${o.block_height}: ` : 'Offline seed: ') + o.block_hash.slice(0, 24) + '...';
+  } catch (e) {
+    $('oracleFortune').textContent = 'Не удалось опросить оракула: ' + e.message;
+  }
+}
+
+async function loadWall() {
+  try {
+    const res = await api('/api/wall');
+    state.tipPubKey = res.tip_pubkey || state.tipPubKey;
+    const feed = $('wallFeed');
+    feed.innerHTML = '';
+    for (const p of res.posts || []) {
+      const card = document.createElement('div');
+      card.className = 'post' + (p.gold ? ' gold' : '');
+
+      const head = document.createElement('div');
+      head.className = 'post-head';
+      const title = document.createElement('strong');
+      title.textContent = `${p.sticker} ${p.callsign}` + (p.gold ? ' 👑 GOLD VIP' : '');
+      const meta = document.createElement('span');
+      meta.className = 'mono muted';
+      meta.textContent = `#${p.id} • block #${p.block_height}`;
+      head.append(title, meta);
+
+      const body = document.createElement('div');
+      body.className = 'post-body';
+      body.textContent = p.text;
+
+      const foot = document.createElement('div');
+      foot.className = 'row';
+      const author = document.createElement('span');
+      author.className = 'mono muted';
+      author.textContent = p.author_pub.slice(0, 18) + '...';
+      foot.appendChild(author);
+
+      if (p.gold && p.gold_txid) {
+        const proof = document.createElement('span');
+        proof.className = 'pill';
+        proof.textContent = `Tx verified @ #${p.gold_height}`;
+        foot.appendChild(proof);
+      } else if (!p.gold && state.tipPubKey) {
+        const payUri = `rosaria://pay?to=${state.tipPubKey}&amount=0.01&memo=${encodeURIComponent('wall:' + p.id)}`;
+        const payLink = document.createElement('a');
+        payLink.className = 'btn gold';
+        payLink.href = payUri;
+        payLink.textContent = '⚡ Позолотить (0.01 RSRIA)';
+
+        const verifyBtn = document.createElement('button');
+        verifyBtn.className = 'sec';
+        verifyBtn.textContent = 'Подтвердить TxID';
+        verifyBtn.onclick = async () => {
+          const txid = prompt('Вставь 64-символьный TxID оплаты (проверим Merkle-пруф в ноде):');
+          if (!txid) return;
+          try {
+            await api('/api/wall/boost', { method: 'POST', body: JSON.stringify({ post_id: p.id, txid }) });
+            toast('Пост подтверждён в блокчейне и стал GOLD VIP!');
+            loadWall();
+          } catch (e) {
+            toast(e.message);
+          }
+        };
+        foot.append(payLink, verifyBtn);
+      }
+
+      card.append(head, body, foot);
+      feed.appendChild(card);
+    }
+  } catch (e) {
+    toast('Ошибка загрузки стены: ' + e.message);
+  }
+}
+
+$('genChallengeBtn').onclick = async () => {
+  try {
+    const res = await api('/api/auth/challenge', { method: 'POST' });
+    state.challenge = res.challenge;
+    state.signUri = res.sign_uri;
+    $('signDeepLink').href = res.sign_uri;
+    $('challengeText').textContent = res.sign_uri;
+    $('challengeBox').classList.remove('hidden');
+  } catch (e) { toast(e.message); }
+};
+
+$('copySignUri').onclick = async () => {
+  if (!state.signUri) return;
+  await navigator.clipboard.writeText(state.signUri);
+  toast('URI скопирован — вставь в RosariaConnect');
+};
+
+$('pubInput').addEventListener('input', (e) => {
+  const raw = e.target.value.trim();
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const obj = JSON.parse(raw);
+      if (obj.pubkey) $('pubInput').value = obj.pubkey;
+      if (obj.signature) $('sigInput').value = obj.signature;
+    } catch {}
+  }
+});
+
+$('verifyBtn').onclick = async () => {
+  try {
+    const res = await api('/api/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge: state.challenge,
+        pubkey: $('pubInput').value.trim(),
+        signature: $('sigInput').value.trim(),
+      }),
+    });
+    state.token = res.session_token;
+    localStorage.setItem('rosaria_wall_token', state.token);
+    toast('Вход выполнен: ' + res.callsign);
+    await loadMe();
+    await loadOracle();
+  } catch (e) { toast(e.message); }
+};
+
+$('guestBtn').onclick = async () => {
+  try {
+    const res = await api('/api/auth/guest', { method: 'POST' });
+    state.token = res.session_token;
+    localStorage.setItem('rosaria_wall_token', state.token);
+    toast('Гостевой ключ создан и проверен: ' + res.callsign);
+    await loadMe();
+    await loadOracle();
+  } catch (e) { toast(e.message); }
+};
+
+$('logoutBtn').onclick = () => {
+  state.token = '';
+  state.pubkey = '';
+  localStorage.removeItem('rosaria_wall_token');
+  loadMe();
+  loadOracle();
+};
+
+$('refreshMeBtn').onclick = loadMe;
+$('refreshOracleBtn').onclick = loadOracle;
+
+document.querySelectorAll('.stk').forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll('.stk').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.sticker = btn.dataset.s;
+  };
+});
+
+$('postBtn').onclick = async () => {
+  const text = $('postText').value.trim();
+  if (!text) return toast('Напиши текст сообщения');
+  try {
+    await api('/api/wall', {
+      method: 'POST',
+      body: JSON.stringify({ sticker: state.sticker, text }),
+    });
+    $('postText').value = '';
+    toast('Опубликовано на Rosaria Wall!');
+    loadWall();
+  } catch (e) { toast(e.message); }
+};
+
+(async () => {
+  await loadStatus();
+  await loadMe();
+  await loadOracle();
+  await loadWall();
+  setInterval(loadStatus, 5000);
+  setInterval(loadOracle, 10000);
+})();
+</script>
+</body>
+</html>

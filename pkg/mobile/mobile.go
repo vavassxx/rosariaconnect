@@ -237,6 +237,243 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 	return string(res), nil
 }
 
+type bgMinerHandle struct {
+	cancel        context.CancelFunc
+	done          chan struct{}
+	threads       int
+	blocksMined   uint64
+	lastHeight    uint64
+	lastHash      string
+	lastElapsedMs int64
+	balance       uint64
+	lastError     string
+}
+
+var (
+	minerMu     sync.Mutex
+	activeMiner *bgMinerHandle
+)
+
+// StartBackgroundMiner launches a continuous background CPU mining loop that mines blocks
+// until StopBackgroundMiner is called. If the embedded P2P node is running, mined blocks
+// are applied to its active Store and broadcast to peers automatically.
+func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, threads int64) (string, error) {
+	minerMu.Lock()
+	if activeMiner != nil {
+		st := minerStatusLocked()
+		minerMu.Unlock()
+		return st, nil
+	}
+	minerMu.Unlock()
+
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	if threads < 1 {
+		threads = 1
+	}
+	if threads > 8 {
+		threads = 8
+	}
+
+	netID := w.Summary().NetworkID
+	powFn := pow.HashSHA256d
+	if netID == types.NetworkTestnet {
+		powFn = pow.HashArgon2id
+	}
+	minerPub := w.PrimaryAddress()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &bgMinerHandle{
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		threads: int(threads),
+		balance: w.Summary().Balance,
+	}
+
+	minerMu.Lock()
+	if activeMiner != nil {
+		cancel()
+		st := minerStatusLocked()
+		minerMu.Unlock()
+		return st, nil
+	}
+	activeMiner = h
+	minerMu.Unlock()
+
+	go func() {
+		defer close(h.done)
+		var ownStore *storage.Store
+		defer func() {
+			if ownStore != nil {
+				_ = ownStore.Close()
+			}
+		}()
+
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+
+			// Prefer the embedded node's store + P2P broadcaster if running.
+			nodeMu.Lock()
+			var st *storage.Store
+			var broadcaster *p2p.Node
+			if activeNode != nil && activeNode.store != nil {
+				st = activeNode.store
+				broadcaster = activeNode.p2p
+			}
+			nodeMu.Unlock()
+
+			if st != nil && ownStore != nil {
+				_ = ownStore.Close()
+				ownStore = nil
+			}
+			if st == nil {
+				if ownStore == nil {
+					opened, err := storage.OpenNetwork(chainDBPath, netID)
+					if err != nil {
+						minerMu.Lock()
+						h.lastError = err.Error()
+						minerMu.Unlock()
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(2 * time.Second):
+							continue
+						}
+					}
+					ownStore = opened
+				}
+				st = ownStore
+			}
+
+			tipH, tipHash := st.Tip()
+			nextH := tipH + 1
+			nextBits, prevTS, err := st.ExpectedNextBits()
+			if err != nil {
+				minerMu.Lock()
+				h.lastError = err.Error()
+				minerMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+					continue
+				}
+			}
+			ts := uint64(time.Now().Unix())
+			if ts < prevTS {
+				ts = prevTS
+			}
+			subsidy := economics.BlockSubsidy(netID, nextH)
+			var hbuf [8]byte
+			binary.LittleEndian.PutUint64(hbuf[:], nextH)
+			cb := types.Tx{
+				Version:   types.CurrentSchemaVersion,
+				NetworkID: netID,
+				Type:      types.TxTypeCoinbase,
+				Inputs:    []types.TxInput{{Signature: hbuf[:]}},
+				Outputs:   []types.TxOutput{{Value: subsidy, RecipientPubKey: minerPub[:]}},
+			}
+			txs := []types.Tx{cb}
+			txids := []types.Hash{cb.TxID()}
+			blk := types.Block{
+				Header: types.BlockHeader{
+					Version:      types.CurrentSchemaVersion,
+					NetworkID:    netID,
+					Height:       nextH,
+					PreviousHash: tipHash,
+					MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
+					Timestamp:    ts,
+					Bits:         nextBits,
+				},
+				Transactions: txs,
+			}
+
+			start := time.Now()
+			if err := pow.SolveContext(ctx, &blk.Header, powFn, pow.WorkerConfig{
+				Threads:       h.threads,
+				ThrottlePause: 2 * time.Millisecond,
+			}); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				minerMu.Lock()
+				h.lastError = err.Error()
+				minerMu.Unlock()
+				continue
+			}
+			elapsedMs := time.Since(start).Milliseconds()
+
+			if err := st.ApplyBlock(&blk, subsidy); err != nil {
+				minerMu.Lock()
+				h.lastError = err.Error()
+				minerMu.Unlock()
+				continue
+			}
+			if broadcaster != nil {
+				broadcaster.BroadcastBlock(&blk)
+			}
+			_ = w.Sync(st, nil)
+			blkHash := blk.Header.Hash()
+
+			minerMu.Lock()
+			h.blocksMined++
+			h.lastHeight = blk.Header.Height
+			h.lastHash = hex.EncodeToString(blkHash[:])
+			h.lastElapsedMs = elapsedMs
+			h.balance = w.Summary().Balance
+			h.lastError = ""
+			minerMu.Unlock()
+		}
+	}()
+
+	minerMu.Lock()
+	defer minerMu.Unlock()
+	return minerStatusLocked(), nil
+}
+
+// StopBackgroundMiner stops the continuous background CPU miner if running.
+func StopBackgroundMiner() error {
+	minerMu.Lock()
+	h := activeMiner
+	activeMiner = nil
+	minerMu.Unlock()
+	if h == nil {
+		return nil
+	}
+	h.cancel()
+	<-h.done
+	return nil
+}
+
+// MinerStatusJSON returns the live status of the background CPU miner.
+func MinerStatusJSON() (string, error) {
+	minerMu.Lock()
+	defer minerMu.Unlock()
+	return minerStatusLocked(), nil
+}
+
+func minerStatusLocked() string {
+	if activeMiner == nil {
+		b, _ := json.Marshal(map[string]any{"running": false})
+		return string(b)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"running":         true,
+		"threads":         activeMiner.threads,
+		"blocks_mined":    activeMiner.blocksMined,
+		"last_height":     activeMiner.lastHeight,
+		"last_hash":       activeMiner.lastHash,
+		"last_elapsed_ms": activeMiner.lastElapsedMs,
+		"balance":         activeMiner.balance,
+		"last_error":      activeMiner.lastError,
+	})
+	return string(b)
+}
+
 // RemoteNetworkInfoJSON queries GetNetworkInfo on a remote Core API node.
 func RemoteNetworkInfoJSON(endpoint, token string) (string, error) {
 	info, err := rosaria.NewClient(endpoint, token).GetNetworkInfo(context.Background())
@@ -565,6 +802,7 @@ func StopNodeAndRelay() error {
 	if h.p2p != nil {
 		_ = h.p2p.Close()
 	}
+	_ = StopBackgroundMiner()
 	if h.store != nil {
 		_ = h.store.Close()
 	}

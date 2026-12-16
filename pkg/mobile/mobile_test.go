@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
@@ -93,5 +94,31 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	}
 	if err := StopNodeAndRelay(); err != nil {
 		t.Fatalf("StopNodeAndRelay: %v", err)
+	}
+
+	// Verify continuous background CPU miner mines at least 1 block and stops cleanly.
+	if _, err := StartBackgroundMiner(regBK, "p", regDB, 1); err != nil {
+		t.Fatalf("StartBackgroundMiner: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	minedBG := false
+	for time.Now().Before(deadline) {
+		ms, err := MinerStatusJSON()
+		if err == nil {
+			var mv map[string]any
+			if json.Unmarshal([]byte(ms), &mv) == nil {
+				if cnt, ok := mv["blocks_mined"].(float64); ok && cnt >= 1 {
+					minedBG = true
+					break
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := StopBackgroundMiner(); err != nil {
+		t.Fatalf("StopBackgroundMiner: %v", err)
+	}
+	if !minedBG {
+		t.Fatalf("expected background miner to mine at least 1 regtest block")
 	}
 }
