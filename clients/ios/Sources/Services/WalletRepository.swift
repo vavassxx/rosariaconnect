@@ -182,7 +182,12 @@ final class WalletRepository: ObservableObject {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
         let prevBal = summary?.balance ?? 0
-        let sumStr = try callGo { MobileSyncSummaryJSON(backup, pass, chainDbFile().path, $0) }
+        let sumStr: String
+        if !rpcUrl.isEmpty, let remote = try? callGo({ MobileSyncRemoteSummaryJSON(backup, pass, rpcUrl, rpcToken, $0) }) {
+            sumStr = remote
+        } else {
+            sumStr = try callGo { MobileSyncSummaryJSON(backup, pass, chainDbFile().path, $0) }
+        }
         let addr = try callGo { MobilePrimaryAddress(backup, pass, $0) }
         let mPub = try callGo { MobileMessengerPubKey(backup, pass, $0) }
         let dict = (try? JSONSerialization.jsonObject(with: Data(sumStr.utf8)) as? [String: Any]) ?? [:]
@@ -195,7 +200,7 @@ final class WalletRepository: ObservableObject {
             utxoCount: (dict["utxo_count"] as? NSNumber)?.intValue ?? 0
         )
         DispatchQueue.main.async { self.summary = sum }
-        addLog("Synced local DB: balance=\(bal)")
+        addLog("Synced balance=\(bal)")
         if bal > prevBal {
             notifications.post(title: "Balance Updated", body: "+\(bal - prevBal) base units received")
         }
@@ -207,7 +212,14 @@ final class WalletRepository: ObservableObject {
         MobileValidateAddress(toPubHex.trimmingCharacters(in: .whitespaces), &vErr)
         if let vErr { throw vErr }
         let backup = try Data(contentsOf: walletFile)
-        let txHex = try callGo { MobileCreateTransferHex(backup, pass, toPubHex.trimmingCharacters(in: .whitespaces), amountBase, feeBase, chainDbFile().path, $0) }
+        let trimmedTo = toPubHex.trimmingCharacters(in: .whitespaces)
+        let txHex: String
+        if broadcast && !rpcUrl.isEmpty,
+           let remoteTx = try? callGo({ MobileCreateRemoteTransferHex(backup, pass, trimmedTo, amountBase, feeBase, rpcUrl, rpcToken, $0) }) {
+            txHex = remoteTx
+        } else {
+            txHex = try callGo { MobileCreateTransferHex(backup, pass, trimmedTo, amountBase, feeBase, chainDbFile().path, $0) }
+        }
         if broadcast && !rpcUrl.isEmpty {
             let txid = try callGo { MobileRemoteSubmitTx(rpcUrl, rpcToken, txHex, $0) }
             addLog("Broadcast TRANSFER txid=\(txid)")
@@ -216,6 +228,14 @@ final class WalletRepository: ObservableObject {
         }
         addLog("Signed TRANSFER tx (\(txHex.count / 2) bytes)")
         return "Signed TX:\n\(txHex.prefix(64))..."
+    }
+
+    func discoverNodes(timeoutMs: Int64 = 2500) throws -> [[String: Any]] {
+        let netId = summary?.networkId ?? preferredNetworkId
+        let raw = try callGo { MobileDiscoverNodesJSON(netId, timeoutMs, $0) }
+        let arr = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String: Any]]) ?? []
+        addLog("Discovered \(arr.count) LAN node(s)")
+        return arr
     }
 
     func burnCoins(amountBase: Int64, feeBase: Int64, memo: String, broadcast: Bool) throws -> String {
@@ -428,9 +448,24 @@ final class WalletRepository: ObservableObject {
             guard units > 0 else {
                 throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Amount must be > 0"])
             }
-            let fee = link.fee > 0 ? link.fee : 10_000
-            let txHex = try callGo {
-                MobileCreateTransferHex(backup, pass, link.to, units, fee, chainDbFile().path, $0)
+            let fee: Int64
+            if link.fee > 0 {
+                fee = link.fee
+            } else if !rpcUrl.isEmpty,
+                      let est = try? callGo({ MobileRemoteEstimateFee(rpcUrl, rpcToken, 500, $0) }),
+                      est > 0 {
+                fee = max(est, 500_000)
+            } else {
+                fee = 500_000
+            }
+            let txHex: String
+            if !rpcUrl.isEmpty,
+               let remoteTx = try? callGo({ MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }) {
+                txHex = remoteTx
+            } else {
+                txHex = try callGo {
+                    MobileCreateTransferHex(backup, pass, link.to, units, fee, chainDbFile().path, $0)
+                }
             }
             var txid = ""
             if !rpcUrl.isEmpty {

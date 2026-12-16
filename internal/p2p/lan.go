@@ -10,10 +10,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
+	"github.com/vavassxx/rosariaconnect/internal/discovery"
 )
 
 const (
-	lanDiscoveryPort     = 19779
+	lanDiscoveryPort     = discovery.LANDiscoveryPort
 	lanMaxConcurrentDial = 8
 	lanDialCooldown      = 10 * time.Second
 )
@@ -31,9 +32,8 @@ func (n *Node) startLANDiscovery() {
 		_ = pc.Close()
 	}()
 
-	prefix := fmt.Sprintf("ROSARIA_LAN:%d:", n.cfg.NetworkID)
 	go func() {
-		buf := make([]byte, 1024)
+		buf := make([]byte, 2048)
 		sem := make(chan struct{}, lanMaxConcurrentDial)
 		recentDial := make(map[peer.ID]time.Time)
 
@@ -45,11 +45,11 @@ func (n *Node) startLANDiscovery() {
 				}
 				continue
 			}
-			msg := strings.TrimSpace(string(buf[:sz]))
-			if !strings.HasPrefix(msg, prefix) {
+			ep, ok := discovery.ParseLANBeacon(string(buf[:sz]))
+			if !ok || ep.NetworkID != n.cfg.NetworkID || ep.P2PAddr == "" {
 				continue
 			}
-			maddrStr := strings.TrimPrefix(msg, prefix)
+			maddrStr := ep.P2PAddr
 			ma, err := multiaddr.NewMultiaddr(maddrStr)
 			if err != nil {
 				continue
@@ -99,15 +99,26 @@ func (n *Node) startLANBroadcaster() {
 
 	go func() {
 		defer conn.Close()
-		ticker := time.NewTicker(4 * time.Second)
+		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 
 		sendBeacon := func() {
+			tipH, _ := n.store.Tip()
 			for _, a := range n.Addrs() {
-				if isPrivateIPv4Multiaddr(a) {
-					payload := fmt.Sprintf("ROSARIA_LAN:%d:%s", n.cfg.NetworkID, a)
-					_, _ = conn.Write([]byte(payload))
+				ipStr, ok := privateIPv4FromMultiaddr(a)
+				if !ok {
+					continue
 				}
+				ep := discovery.NodeEndpoint{
+					NetworkID: n.cfg.NetworkID,
+					PeerID:    n.host.ID().String(),
+					P2PAddr:   a,
+					TipHeight: tipH,
+				}
+				if n.cfg.AdvertiseRPCPort > 0 {
+					ep.RPCURL = fmt.Sprintf("http://%s:%d", ipStr, n.cfg.AdvertiseRPCPort)
+				}
+				_, _ = conn.Write([]byte(discovery.EncodeLANBeacon(ep)))
 			}
 		}
 
@@ -123,15 +134,18 @@ func (n *Node) startLANBroadcaster() {
 	}()
 }
 
-func isPrivateIPv4Multiaddr(maddr string) bool {
+func privateIPv4FromMultiaddr(maddr string) (string, bool) {
 	if !strings.HasPrefix(maddr, "/ip4/") {
-		return false
+		return "", false
 	}
 	rest := strings.TrimPrefix(maddr, "/ip4/")
 	ipStr, _, ok := strings.Cut(rest, "/")
 	if !ok {
-		return false
+		return "", false
 	}
 	ip := net.ParseIP(ipStr)
-	return ip != nil && ip.IsPrivate()
+	if ip == nil || !ip.IsPrivate() {
+		return "", false
+	}
+	return ipStr, true
 }

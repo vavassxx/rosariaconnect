@@ -14,12 +14,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/api"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/discovery"
 	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
@@ -508,6 +510,94 @@ func RemoteEstimateFee(endpoint, token string, targetWeight int64) (int64, error
 	return int64(fee), nil
 }
 
+// DiscoverNodesJSON passively listens for RosariaConnect node beacons on LAN (and future
+// discovery providers) for timeoutMs milliseconds without running a local node.
+func DiscoverNodesJSON(networkID, timeoutMs int64) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 2500
+	}
+	if timeoutMs > 10000 {
+		timeoutMs = 10000
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	nodes := discovery.DiscoverAll(ctx, uint32(networkID), discovery.LANProvider{})
+	b, err := json.Marshal(nodes)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// SyncRemoteSummaryJSON fetches live UTXOs for the wallet's primary address from a remote
+// Core API node without needing a local chain database or embedded full node.
+func SyncRemoteSummaryJSON(backupJSON []byte, passphrase, rpcURL, rpcToken string) (string, error) {
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(w.Summary())
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CreateRemoteTransferHex builds and signs a TRANSFER transaction using UTXOs fetched
+// from a remote Core API node (no local full node or chain DB required).
+func CreateRemoteTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, fee int64, rpcURL, rpcToken string) (string, error) {
+	if amount <= 0 || fee < 0 {
+		return "", errors.New("mobile: invalid amount or fee")
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil {
+		return "", err
+	}
+	toPub, err := crypto.ParsePubKeyHex(toPubHex)
+	if err != nil {
+		return "", err
+	}
+	tx, err := w.CreateTransfer(toPub, uint64(amount), uint64(fee))
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tx.MarshalCanonical()), nil
+}
+
+func hydrateWalletFromRemote(w *wallet.Wallet, rpcURL, rpcToken string) error {
+	pub := w.PrimaryAddress()
+	pubHex := hex.EncodeToString(pub[:])
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	remoteUTXOs, err := rosaria.NewClient(rpcURL, rpcToken).GetUTXO(ctx, pubHex)
+	if err != nil {
+		return err
+	}
+	utxos := make(map[types.OutPoint]ledger.UTXOEntry, len(remoteUTXOs))
+	for _, ru := range remoteUTXOs {
+		txidBytes, err := hex.DecodeString(ru.TxID)
+		if err != nil || len(txidBytes) != 32 {
+			continue
+		}
+		var txid types.Hash
+		copy(txid[:], txidBytes)
+		utxos[types.OutPoint{TxID: txid, Vout: ru.Vout}] = ledger.UTXOEntry{
+			Value:      ru.Value,
+			PubKey:     pub,
+			Height:     ru.Height,
+			IsCoinbase: ru.IsCoinbase,
+		}
+	}
+	w.LoadExternalUTXOs(utxos)
+	return nil
+}
+
 // MessengerPubKey returns the 33-byte compressed public key used by the off-chain E2EE messenger.
 func MessengerPubKey(backupJSON []byte, passphrase string) (string, error) {
 	w, err := wallet.RestoreBackup(backupJSON, passphrase)
@@ -671,6 +761,22 @@ var (
 	activeNode *nodeRelayHandle
 )
 
+func parsePort(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.HasPrefix(addr, "unix://") {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
 func isLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -745,13 +851,14 @@ func StartNodeAndRelay(
 	ctx, cancel := context.WithCancel(context.Background())
 	pool := mempool.New(mempool.DefaultConfig())
 	p2pNode, err := p2p.NewNode(ctx, p2p.Config{
-		NetworkID:   netID,
-		ListenAddrs: []string{listenP2P},
-		Bootstrap:   peers,
-		BlockReward: ledger.RegtestBlockReward,
-		PoWFunc:     powFn,
-		EnableNAT:   enableNAT,
-		EnableMDNS:  enableLAN,
+		NetworkID:        netID,
+		ListenAddrs:      []string{listenP2P},
+		Bootstrap:        peers,
+		BlockReward:      ledger.RegtestBlockReward,
+		PoWFunc:          powFn,
+		EnableNAT:        enableNAT,
+		EnableMDNS:       enableLAN,
+		AdvertiseRPCPort: parsePort(listenRPC),
 	}, st, pool)
 	if err != nil {
 		cancel()

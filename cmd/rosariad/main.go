@@ -11,8 +11,10 @@ import (
 	"flag"
 	"fmt"
 	"math/bits"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -34,6 +36,22 @@ func networkConfig(devnet bool) (uint32, pow.HashFunc) {
 		return types.NetworkTestnet, pow.HashArgon2id
 	}
 	return types.NetworkRegtest, pow.HashSHA256d
+}
+
+func parseRPCPort(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.HasPrefix(addr, "unix://") {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
 }
 
 func openStore(dbPath string, devnet bool, pruneKeep uint64) (*storage.Store, uint32, pow.HashFunc, error) {
@@ -501,12 +519,13 @@ func cmdNode(args []string) error {
 
 	pool := mempool.New(mempool.DefaultConfig())
 	node, err := p2p.NewNode(ctx, p2p.Config{
-		NetworkID:   netID,
-		ListenAddrs: []string{*listen},
-		Bootstrap:   peers,
-		BlockReward: ledger.RegtestBlockReward,
-		PoWFunc:     powFn,
-		EnableMDNS:  true,
+		NetworkID:        netID,
+		ListenAddrs:      []string{*listen},
+		Bootstrap:        peers,
+		BlockReward:      ledger.RegtestBlockReward,
+		PoWFunc:          powFn,
+		EnableMDNS:       true,
+		AdvertiseRPCPort: parseRPCPort(*rpcAddr),
 	}, st, pool)
 	if err != nil {
 		return err

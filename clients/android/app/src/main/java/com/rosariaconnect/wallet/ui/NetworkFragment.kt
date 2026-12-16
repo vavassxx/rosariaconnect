@@ -86,7 +86,7 @@ class NetworkFragment : Fragment() {
         }
         nodeStatusView = Theme.monoBadge(ctx, "Not queried yet")
         rpcBox.addView(nodeStatusView)
-        rpcBox.addView(Theme.secondaryButton(ctx, "Check Node Info", Theme.Primary) {
+        val checkBtn = Theme.secondaryButton(ctx, "Check Node Info", Theme.Primary) {
             repo.rpcUrl = urlEdit.text?.toString().orEmpty()
             if (repo.proMode) repo.rpcToken = tokEdit.text?.toString().orEmpty()
             nodeStatusView.text = "Connecting..."
@@ -102,7 +102,38 @@ class NetworkFragment : Fragment() {
                     nodeStatusView.text = "Unreachable: ${it.message}"
                 }
             )
-        }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
+        }
+        val discoverBtn = Theme.primaryButton(ctx, "Auto-Discover Nodes") {
+            nodeStatusView.text = "Scanning LAN for live nodes (2.5s)..."
+            repo.runAsync(
+                work = { repo.discoverNodes(2500L) },
+                onSuccess = { arr ->
+                    if (arr.length() == 0) {
+                        nodeStatusView.text = "No LAN nodes found on UDP :19779"
+                        return@runAsync
+                    }
+                    val best = arr.getJSONObject(0)
+                    val bestRpc = best.optString("rpc_url")
+                    val bestP2P = best.optString("p2p_addr")
+                    val h = best.optLong("tip_height")
+                    if (bestRpc.isNotBlank()) {
+                        repo.rpcUrl = bestRpc
+                        urlEdit.setText(bestRpc)
+                    }
+                    if (bestP2P.isNotBlank()) {
+                        repo.nodeBootstrap = bestP2P
+                    }
+                    nodeStatusView.text =
+                        "Found ${arr.length()} node(s) — selected best:\n" +
+                        "RPC: ${bestRpc.ifBlank { "none" }}\n" +
+                        "Tip Height: #$h (${best.optString("source", "lan")})"
+                },
+                onError = {
+                    nodeStatusView.text = "Discovery error: ${it.message}"
+                }
+            )
+        }
+        rpcBox.addView(Theme.rowButtons(ctx, discoverBtn, checkBtn))
         root.addView(rpcCard)
 
         // Embedded Full Node + Messenger Relay + Core API (Configurable + Keep-Awake)

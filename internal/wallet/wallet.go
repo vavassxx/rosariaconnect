@@ -489,6 +489,19 @@ func (w *Wallet) Summary() Summary {
 	}
 }
 
+// LoadExternalUTXOs replaces the wallet's in-memory UTXO set with UTXOs fetched from a
+// remote Core API node, enabling light/mobile transfers without a local chain database.
+func (w *Wallet) LoadExternalUTXOs(utxos map[types.OutPoint]ledger.UTXOEntry) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.utxos = make(map[types.OutPoint]ledger.UTXOEntry, len(utxos))
+	for op, u := range utxos {
+		if _, owned := w.keys[u.PubKey]; owned {
+			w.utxos[op] = u
+		}
+	}
+}
+
 // CreateTransfer builds, signs, and tracks an unconfirmed TRANSFER transaction
 // without exposing private keys to the caller.
 func (w *Wallet) CreateTransfer(toPub [crypto.PubKeySize]byte, amount, fee uint64) (types.Tx, error) {

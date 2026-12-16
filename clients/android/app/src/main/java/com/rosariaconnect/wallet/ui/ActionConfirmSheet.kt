@@ -211,7 +211,7 @@ object ActionConfirmSheet {
             "pay" -> {
                 val amtStr = link.optString("amount").ifBlank { "0" }
                 val asset = link.optString("asset_id")
-                val fee = link.optLong("fee", 10_000L).let { if (it <= 0L) 10_000L else it }
+                val fee = link.optLong("fee", 500_000L).let { if (it <= 0L) 500_000L else it }
                 addRow("RECIPIENT", link.optString("to"))
                 addRow("AMOUNT", if (asset.isBlank()) "$amtStr RSRIA" else "$amtStr (RNA ${asset.take(12)}...)")
                 addRow("NETWORK FEE", Theme.formatRsria(fee))
@@ -333,12 +333,13 @@ object ActionConfirmSheet {
             "pay" -> {
                 val to = link.optString("to")
                 val amtStr = link.optString("amount").ifBlank { "0" }
-                val fee = link.optLong("fee", 10_000L).let { if (it <= 0L) 10_000L else it }
+                val feeHint = link.optLong("fee", 0L)
                 val memo = link.optString("memo")
                 repo.runAsync(
                     work = {
                         val units = parseRsriaToBaseUnits(amtStr)
                         if (units <= 0L) error("Payment amount must be > 0")
+                        val fee = if (feeHint > 0L) feeHint else repo.estimateFeeOrDefault(500L, 500_000L)
                         val doBroadcast = repo.rpcUrl.isNotBlank()
                         val (txHex, txid) = repo.sendTransfer(to, units, fee, broadcast = doBroadcast)
                         val broadcastNote = if (txid != null) "broadcasted to node" else "signed locally"

@@ -151,12 +151,13 @@ func (c *nodeController) Start(cfg nodeTUIConfig) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	pool := mempool.New(mempool.DefaultConfig())
 	n, err := p2p.NewNode(ctx, p2p.Config{
-		NetworkID:   netID,
-		ListenAddrs: []string{cfg.ListenAddr},
-		Bootstrap:   peers,
-		BlockReward: ledger.RegtestBlockReward,
-		PoWFunc:     powFn,
-		EnableMDNS:  cfg.LANMode,
+		NetworkID:        netID,
+		ListenAddrs:      []string{cfg.ListenAddr},
+		Bootstrap:        peers,
+		BlockReward:      ledger.RegtestBlockReward,
+		PoWFunc:          powFn,
+		EnableMDNS:       cfg.LANMode,
+		AdvertiseRPCPort: parseRPCPort(cfg.RPCAddr),
 	}, st, pool)
 	if err != nil {
 		cancel()

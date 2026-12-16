@@ -122,7 +122,7 @@ struct ActionConfirmSheet: View {
                             detailRow("AMOUNT", val)
                         }
                         if link.action == "pay" {
-                            detailRow("NETWORK FEE", Theme.formatRsria(link.fee > 0 ? link.fee : 10_000))
+                            detailRow("NETWORK FEE", Theme.formatRsria(link.fee > 0 ? link.fee : 500_000))
                         }
                         if !link.memo.isEmpty { detailRow("MEMO", link.memo) }
                         if !link.challenge.isEmpty { detailRow("CHALLENGE", link.challenge) }

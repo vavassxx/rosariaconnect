@@ -44,14 +44,15 @@ const (
 
 // Config configures a RosariaConnect P2P node.
 type Config struct {
-	NetworkID   uint32
-	ListenAddrs []string
-	Bootstrap   []string
-	MaxPeers    int
-	BlockReward uint64
-	PoWFunc     pow.HashFunc
-	EnableNAT   bool
-	EnableMDNS  bool
+	NetworkID        uint32
+	ListenAddrs      []string
+	Bootstrap        []string
+	MaxPeers         int
+	BlockReward      uint64
+	PoWFunc          pow.HashFunc
+	EnableNAT        bool
+	EnableMDNS       bool
+	AdvertiseRPCPort int // optional Core API TCP port included in LAN discovery beacons
 }
 
 // Metrics reports node network, chain, and storage counters.

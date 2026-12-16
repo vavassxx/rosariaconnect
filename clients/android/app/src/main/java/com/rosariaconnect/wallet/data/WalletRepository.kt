@@ -217,7 +217,16 @@ class WalletRepository(private val ctx: Context) {
     fun syncLocal(): WalletSummary {
         val pass = requirePass()
         val backup = walletFile.readBytes()
-        val raw = JSONObject(Mobile.syncSummaryJSON(backup, pass, chainDbFile().absolutePath))
+        val rawStr = if (rpcUrl.isNotBlank()) {
+            try {
+                Mobile.syncRemoteSummaryJSON(backup, pass, rpcUrl, rpcToken)
+            } catch (_: Throwable) {
+                Mobile.syncSummaryJSON(backup, pass, chainDbFile().absolutePath)
+            }
+        } else {
+            Mobile.syncSummaryJSON(backup, pass, chainDbFile().absolutePath)
+        }
+        val raw = JSONObject(rawStr)
         val addr = Mobile.primaryAddress(backup, pass)
         val mPub = Mobile.messengerPubKey(backup, pass)
         val sum = WalletSummary(
@@ -229,7 +238,7 @@ class WalletRepository(private val ctx: Context) {
         )
         val prevBalance = cachedSummary?.balance ?: 0L
         cachedSummary = sum
-        addLog("Synced local DB: balance=${sum.balance}, utxos=${sum.utxoCount}")
+        addLog("Synced balance=${sum.balance}, utxos=${sum.utxoCount}")
         if (sum.balance > prevBalance) {
             notifications.post("Balance Updated", "New balance: ${sum.balance - prevBalance} base units received")
         }
@@ -239,9 +248,16 @@ class WalletRepository(private val ctx: Context) {
     fun sendTransfer(toPubHex: String, amountBase: Long, feeBase: Long, broadcast: Boolean): Pair<String, String?> {
         val pass = requirePass()
         Mobile.validateAddress(toPubHex.trim())
-        val txHex = Mobile.createTransferHex(
-            walletFile.readBytes(), pass, toPubHex.trim(), amountBase, feeBase, chainDbFile().absolutePath
-        )
+        val backup = walletFile.readBytes()
+        val txHex = if (broadcast && rpcUrl.isNotBlank()) {
+            try {
+                Mobile.createRemoteTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, rpcUrl, rpcToken)
+            } catch (_: Throwable) {
+                Mobile.createTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, chainDbFile().absolutePath)
+            }
+        } else {
+            Mobile.createTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, chainDbFile().absolutePath)
+        }
         var txid: String? = null
         if (broadcast && rpcUrl.isNotBlank()) {
             txid = Mobile.remoteSubmitTx(rpcUrl, rpcToken, txHex)
@@ -395,6 +411,23 @@ class WalletRepository(private val ctx: Context) {
     fun postCallback(callbackUrl: String, payload: JSONObject) {
         Mobile.postCallbackJSON(callbackUrl, payload.toString())
         addLog("Delivered callback to $callbackUrl")
+    }
+
+    fun estimateFeeOrDefault(targetWeight: Long = 500L, fallback: Long = 500_000L): Long {
+        if (rpcUrl.isBlank()) return fallback
+        return try {
+            val est = Mobile.remoteEstimateFee(rpcUrl, rpcToken, targetWeight)
+            if (est > fallback) est else fallback
+        } catch (_: Throwable) {
+            fallback
+        }
+    }
+
+    fun discoverNodes(timeoutMs: Long = 2500L): JSONArray {
+        val netId = cachedSummary?.networkId ?: preferredNetworkId
+        val arr = JSONArray(Mobile.discoverNodesJSON(netId, timeoutMs))
+        addLog("Discovered ${arr.length()} node(s) on LAN (net=$netId)")
+        return arr
     }
 
     fun broadcastTx(txHex: String): String {

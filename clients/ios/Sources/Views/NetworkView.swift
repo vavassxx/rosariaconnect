@@ -66,19 +66,46 @@ struct NetworkView: View {
                         Text(nodeOutput)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(Theme.textSecondary)
-                        Button("Check Node Info") {
-                            nodeOutput = "Connecting..."
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                do {
-                                    let res = try repo.remoteNodeInfo()
-                                    DispatchQueue.main.async { nodeOutput = res }
-                                } catch {
-                                    DispatchQueue.main.async { nodeOutput = "Unreachable: \(error.localizedDescription)" }
+                        HStack(spacing: 10) {
+                            Button("Auto-Discover") {
+                                nodeOutput = "Scanning LAN (2.5s)..."
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    do {
+                                        let nodes = try repo.discoverNodes(timeoutMs: 2500)
+                                        DispatchQueue.main.async {
+                                            guard let best = nodes.first else {
+                                                nodeOutput = "No LAN nodes found on UDP :19779"
+                                                return
+                                            }
+                                            let rpc = best["rpc_url"] as? String ?? ""
+                                            let p2p = best["p2p_addr"] as? String ?? ""
+                                            let h = (best["tip_height"] as? NSNumber)?.int64Value ?? 0
+                                            if !rpc.isEmpty { repo.rpcUrl = rpc }
+                                            if !p2p.isEmpty { repo.nodeBootstrap = p2p }
+                                            nodeOutput = "Found \(nodes.count) node(s):\nRPC: \(rpc)\nTip: #\(h)"
+                                        }
+                                    } catch {
+                                        DispatchQueue.main.async { nodeOutput = "Discovery error: \(error.localizedDescription)" }
+                                    }
                                 }
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+
+                            Button("Check Info") {
+                                nodeOutput = "Connecting..."
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    do {
+                                        let res = try repo.remoteNodeInfo()
+                                        DispatchQueue.main.async { nodeOutput = res }
+                                    } catch {
+                                        DispatchQueue.main.async { nodeOutput = "Unreachable: \(error.localizedDescription)" }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.accent)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(Theme.accent)
                     }
 
                     GlassCard(alt: true) {
