@@ -107,10 +107,10 @@ class SwipeToConfirmView(
                     if (v.translationX >= maxDrag * 0.84f) {
                         confirmed = true
                         v.translationX = maxDrag.toFloat()
-                        v.text = "✓"
+                        thumbView.text = "✓"
                         labelView.text = "Confirming..."
                         labelView.alpha = 1f
-                        performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         onConfirmed()
                     } else {
                         reset()
@@ -339,22 +339,19 @@ object ActionConfirmSheet {
                     work = {
                         val units = parseRsriaToBaseUnits(amtStr)
                         if (units <= 0L) error("Payment amount must be > 0")
-                        val (txHex, txid) = repo.buildSignedTx(to, units, fee, burn = false)
-                        var broadcastNote = "signed locally"
-                        if (repo.rpcUrl.isNotBlank()) {
-                            repo.broadcastTx(txHex)
-                            broadcastNote = "broadcasted to node"
-                        }
+                        val doBroadcast = repo.rpcUrl.isNotBlank()
+                        val (txHex, txid) = repo.sendTransfer(to, units, fee, broadcast = doBroadcast)
+                        val broadcastNote = if (txid != null) "broadcasted to node" else "signed locally"
                         if (callback.isNotEmpty()) {
                             val receipt = JSONObject()
-                                .put("txid", txid)
+                                .put("txid", txid.orEmpty())
                                 .put("tx_hex", txHex)
                                 .put("to", to)
                                 .put("amount", amtStr)
                                 .put("memo", memo)
                             repo.postCallback(callback, receipt)
                         }
-                        "Payment $broadcastNote (txid ${txid.take(12)}...)"
+                        if (txid != null) "Payment $broadcastNote (txid ${txid.take(12)}...)" else "Payment signed locally"
                     },
                     onSuccess = { msg ->
                         repo.pendingLink = null
