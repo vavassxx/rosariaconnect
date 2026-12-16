@@ -131,41 +131,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyPendingDeepLink() {
         val link = repo.pendingLink ?: return
-        when (link.optString("action")) {
-            "connect" -> {
-                repo.pendingLink = null
-                val rpc = link.optString("rpc")
-                val relay = link.optString("relay")
-                val svcName = link.optString("name").ifEmpty { "Service" }
-                if (rpc.isNotEmpty()) repo.rpcUrl = rpc
-                if (relay.isNotEmpty()) repo.relayMaddr = relay
-                repo.addLog("Connected $svcName via rosaria://")
-                repo.notifications.post("Service Connected", "$svcName linked to wallet")
-                Toast.makeText(this, "Connected: $svcName", Toast.LENGTH_LONG).show()
-                bottomNav.selectedItemId = TAB_NETWORK
-                showFragment(NetworkFragment())
-            }
-            "pay" -> {
-                bottomNav.selectedItemId = TAB_WALLET
-                showFragment(WalletFragment())
-            }
-            "chat" -> {
-                bottomNav.selectedItemId = TAB_CHAT
-                showFragment(ChatFragment())
-            }
-            "sign" -> {
-                repo.pendingLink = null
-                val ch = link.optString("challenge")
-                repo.runAsync(
-                    work = { repo.signAuthChallenge(ch) },
-                    onSuccess = { res ->
-                        Theme.copyToClipboard(this, "Signed Challenge", res.toString())
-                        Toast.makeText(this, "Challenge signed & copied", Toast.LENGTH_LONG).show()
-                    },
-                    onError = { Toast.makeText(this, it.message, Toast.LENGTH_LONG).show() }
-                )
-                bottomNav.selectedItemId = TAB_WALLET
-                showFragment(WalletFragment())
+        com.rosariaconnect.wallet.ui.ActionConfirmSheet.show(this, repo, link) { navTab ->
+            when (navTab) {
+                TAB_CHAT -> {
+                    bottomNav.selectedItemId = TAB_CHAT
+                    showFragment(ChatFragment())
+                }
+                TAB_NETWORK -> {
+                    bottomNav.selectedItemId = TAB_NETWORK
+                    showFragment(NetworkFragment())
+                }
+                else -> {
+                    bottomNav.selectedItemId = TAB_WALLET
+                    showFragment(WalletFragment())
+                }
             }
         }
     }

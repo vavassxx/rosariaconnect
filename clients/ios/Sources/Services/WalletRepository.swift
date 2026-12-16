@@ -363,32 +363,106 @@ final class WalletRepository: ObservableObject {
             action: dict["action"] as? String ?? "",
             name: dict["name"] as? String ?? "",
             rpc: dict["rpc"] as? String ?? "",
+            token: dict["token"] as? String ?? "",
             relay: dict["relay"] as? String ?? "",
+            callback: dict["callback"] as? String ?? "",
+            scope: dict["scope"] as? String ?? "read",
             to: dict["to"] as? String ?? "",
             amount: dict["amount"] as? String ?? "",
+            assetId: dict["asset_id"] as? String ?? "",
             fee: (dict["fee"] as? NSNumber)?.int64Value ?? 0,
+            memo: dict["memo"] as? String ?? "",
             text: dict["text"] as? String ?? "",
             challenge: dict["challenge"] as? String ?? ""
         )
         DispatchQueue.main.async {
-            if link.action == "connect" {
+            self.pendingLink = link
+        }
+    }
+
+    func executeDeepLink(_ link: RosariaLink) throws -> String {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let svcName = link.name.isEmpty ? "Service" : link.name
+
+        switch link.action.lowercased() {
+        case "connect":
+            DispatchQueue.main.async {
                 if !link.rpc.isEmpty { self.rpcUrl = link.rpc }
+                if !link.token.isEmpty { self.rpcToken = link.token }
                 if !link.relay.isEmpty { self.relayMaddr = link.relay }
-                self.selectedTab = 2
-                self.notifications.post(title: "Service Connected", body: link.name.isEmpty ? "Service linked" : link.name)
-            } else if link.action == "pay" {
-                self.pendingLink = link
-                self.selectedTab = 0
-            } else if link.action == "chat" {
-                if !link.relay.isEmpty { self.relayMaddr = link.relay }
-                self.pendingLink = link
-                self.selectedTab = 1
-            } else if link.action == "sign", self.isUnlocked, let pass = self.sessionPassphrase,
-                      let backup = try? Data(contentsOf: self.walletFile),
-                      let sig = try? self.callGo({ MobileSignChallengeJSON(backup, pass, link.challenge, $0) }) {
-                Theme.copy(sig)
-                self.notifications.post(title: "Challenge Signed", body: "Signature copied to clipboard")
             }
+            let payloadJSON: String
+            if !link.challenge.isEmpty {
+                payloadJSON = try callGo { MobileSignChallengeJSON(backup, pass, link.challenge, $0) }
+            } else {
+                let obj: [String: Any] = ["pubkey": summary?.address ?? "", "connected": true]
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                payloadJSON = String(data: data, encoding: .utf8) ?? "{}"
+            }
+            if !link.callback.isEmpty {
+                var cbErr: NSError?
+                MobilePostCallbackJSON(link.callback, payloadJSON, &cbErr)
+                if let cbErr { throw cbErr }
+            }
+            addLog("Connected \(svcName) via rosaria://")
+            notifications.post(title: "Service Connected", body: "\(svcName) linked to wallet")
+            return link.callback.isEmpty ? "Connected: \(svcName)" : "Connected & logged into \(svcName)"
+
+        case "sign":
+            let sigJSON = try callGo { MobileSignChallengeJSON(backup, pass, link.challenge, $0) }
+            if !link.callback.isEmpty {
+                var cbErr: NSError?
+                MobilePostCallbackJSON(link.callback, sigJSON, &cbErr)
+                if let cbErr { throw cbErr }
+                addLog("Signed & sent login callback to \(svcName)")
+                return "Signed & logged into \(svcName)"
+            }
+            Theme.copy(sigJSON)
+            addLog("Signed challenge (copied)")
+            return "Challenge signed & copied"
+
+        case "pay":
+            let amtDec = Decimal(string: link.amount.trimmingCharacters(in: .whitespaces)) ?? 0
+            let units = NSDecimalNumber(decimal: amtDec * Decimal(1_000_000_000_000)).int64Value
+            guard units > 0 else {
+                throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Amount must be > 0"])
+            }
+            let fee = link.fee > 0 ? link.fee : 10_000
+            let txHex = try callGo {
+                MobileCreateTransferHex(backup, pass, link.to, units, fee, chainDbFile().path, $0)
+            }
+            var txid = ""
+            if !rpcUrl.isEmpty {
+                txid = try callGo { MobileRemoteSubmitTx(rpcUrl, rpcToken, txHex, $0) }
+                addLog("Broadcast pay txid=\(txid)")
+            }
+            if !link.callback.isEmpty {
+                let obj: [String: Any] = [
+                    "txid": txid,
+                    "tx_hex": txHex,
+                    "to": link.to,
+                    "amount": link.amount,
+                    "memo": link.memo,
+                ]
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                let payload = String(data: data, encoding: .utf8) ?? "{}"
+                var cbErr: NSError?
+                MobilePostCallbackJSON(link.callback, payload, &cbErr)
+                if let cbErr { throw cbErr }
+            }
+            notifications.post(title: "Payment Confirmed", body: "\(link.amount) RSRIA sent")
+            return txid.isEmpty ? "Payment signed" : "Paid (txid: \(txid.prefix(12))...)"
+
+        case "chat":
+            DispatchQueue.main.async {
+                if !link.relay.isEmpty { self.relayMaddr = link.relay }
+                self.selectedTab = 1
+            }
+            return "Opened encrypted chat"
+
+        default:
+            throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Unsupported action: \(link.action)"])
         }
     }
 

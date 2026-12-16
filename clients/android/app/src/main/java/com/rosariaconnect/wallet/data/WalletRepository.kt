@@ -392,5 +392,17 @@ class WalletRepository(private val ctx: Context) {
         return res
     }
 
+    fun postCallback(callbackUrl: String, payload: JSONObject) {
+        Mobile.postCallbackJSON(callbackUrl, payload.toString())
+        addLog("Delivered callback to $callbackUrl")
+    }
+
+    fun broadcastTx(txHex: String): String {
+        if (rpcUrl.isBlank()) error("RPC endpoint is not configured")
+        val txid = Mobile.remoteSubmitTx(rpcUrl, rpcToken, txHex)
+        addLog("Broadcasted tx $txid")
+        return txid
+    }
+
     private fun requirePass(): String = sessionPassphrase ?: error("Wallet is locked")
 }

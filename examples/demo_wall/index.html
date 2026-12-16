@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Rosaria Wall &amp; Block Oracle</title>
+  <title>Rosaria Wall &amp; 5x5 Arcade</title>
   <style>
     :root {
       --bg: #0b0e14;
@@ -26,13 +26,13 @@
       color: var(--text);
       min-height: 100vh;
     }
-    .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 20px 16px 48px; }
     header {
       display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
       margin-bottom: 18px;
     }
-    h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    h1 { margin: 0; font-size: 1.55rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.88rem; margin-top: 4px; }
     .pill {
       display: inline-flex; align-items: center; gap: 8px;
       padding: 6px 12px; border-radius: 999px; font-size: 0.82rem;
@@ -40,21 +40,22 @@
     }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
     .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(295px, 1fr)); gap: 14px; margin-bottom: 16px; }
     .card {
       background: var(--card); border: 1px solid var(--border);
-      border-radius: 14px; padding: 16px;
+      border-radius: 16px; padding: 16px;
     }
     .card.alt { background: var(--card-alt); }
     .card h2 { margin: 0 0 10px; font-size: 1.05rem; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; word-break: break-all; }
-    .muted { color: var(--muted); font-size: 0.85rem; }
+    .muted { color: var(--muted); font-size: 0.84rem; }
     button, .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       background: linear-gradient(135deg, var(--accent), var(--accent2));
       color: #071019; font-weight: 700; border: 0; border-radius: 10px;
       padding: 9px 14px; cursor: pointer; text-decoration: none; font-size: 0.88rem;
     }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     button.sec, .btn.sec {
       background: transparent; color: var(--accent); border: 1px solid var(--border);
     }
@@ -66,13 +67,34 @@
       border: 1px solid var(--border); border-radius: 10px;
       padding: 9px 11px; font-size: 0.88rem; margin-bottom: 8px;
     }
-    textarea { resize: vertical; min-height: 68px; }
+    textarea { resize: vertical; min-height: 64px; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .oracle-box {
       padding: 14px; border-radius: 12px; background: #0c121d; border: 1px dashed var(--accent);
       margin: 10px 0;
     }
-    .roll { font-size: 2rem; font-weight: 800; color: var(--accent); }
+    .roll { font-size: 1.9rem; font-weight: 800; color: var(--accent); }
+
+    /* 5x5 Slot Machine */
+    .slots-wrap {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px;
+      max-width: 390px; margin: 14px auto; padding: 12px;
+      background: #0a0f18; border: 2px solid var(--border); border-radius: 16px;
+    }
+    .slot-cell {
+      aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+      font-size: 1.75rem; background: #141d2c; border: 1px solid #22314a;
+      border-radius: 12px; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
+      user-select: none;
+    }
+    .slot-cell.spin { transform: scale(0.86) rotate(8deg); opacity: 0.7; }
+    .slot-cell.win {
+      border-color: var(--gold);
+      background: rgba(245, 185, 66, 0.2);
+      box-shadow: 0 0 14px rgba(245, 185, 66, 0.55);
+      transform: scale(1.06);
+    }
+
     .post {
       background: var(--card); border: 1px solid var(--border); border-radius: 14px;
       padding: 14px; margin-bottom: 10px;
@@ -82,7 +104,7 @@
       background: linear-gradient(135deg, rgba(245,185,66,0.12), var(--card));
     }
     .post-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
-    .post-body { font-size: 0.96rem; line-height: 1.45; margin: 6px 0 10px; white-space: pre-wrap; }
+    .post-body { font-size: 0.95rem; line-height: 1.45; margin: 6px 0 10px; white-space: pre-wrap; }
     .stickers { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
     .stk {
       background: #0c111a; border: 1px solid var(--border); color: var(--text);
@@ -101,8 +123,8 @@
 <div class="wrap">
   <header>
     <div>
-      <h1>⚡ Rosaria Wall &amp; Block Oracle</h1>
-      <div class="sub">Живая демо-витрина RosariaConnect: <code>rosaria://sign</code>, <code>rosaria://pay</code> и Core API v1</div>
+      <h1>⚡ Rosaria Wall &amp; 5x5 Arcade</h1>
+      <div class="sub">Авто-вход <code>rosaria://connect</code> со свайпом, мини-слоты 5×5 на токенах и Оракул блока</div>
     </div>
     <div class="row">
       <div class="pill"><span id="nodeDot" class="dot"></span><span id="nodeBadge">Подключение к ноде...</span></div>
@@ -111,34 +133,40 @@
   </header>
 
   <div class="grid">
-    <!-- Wallet Auth Card -->
+    <!-- Wallet Connect & Auto-Login Card -->
     <div class="card alt">
-      <h2>1. Вход через кошелёк</h2>
+      <h2>1. Кошелёк (авто-вход без копипасты)</h2>
       <div id="loggedOutBox">
-        <p class="muted">Авторизация без паролей и баз данных — реальная Schnorr-подпись ключом кошелька.</p>
+        <p class="muted">Нажми кнопку — откроется RosariaConnect со свайп-подтверждением. Кошелёк сам вернёт подпись на сайт!</p>
         <div class="row" style="margin-bottom:10px;">
-          <button id="genChallengeBtn">Создать rosaria://sign</button>
-          <button id="guestBtn" class="sec">Быстрый гостевой ключ</button>
+          <button id="oneClickConnectBtn">⚡ Подключить и войти</button>
+          <button id="guestBtn" class="sec">Гостевой ключ (+100 фишек)</button>
         </div>
         <div id="challengeBox" class="hidden">
-          <div class="muted">Открой на телефоне или подпиши в кошельке:</div>
           <div class="row" style="margin:6px 0;">
-            <a id="signDeepLink" class="btn" href="#">Открыть в RosariaConnect</a>
-            <button id="copySignUri" class="sec">Копировать URI</button>
+            <a id="connectDeepLink" class="btn" href="#">Открыть RosariaConnect (Connect + Login)</a>
+            <a id="signDeepLink" class="btn sec" href="#">Только Sign</a>
           </div>
-          <div id="challengeText" class="mono muted" style="margin-bottom:8px;"></div>
-          <input id="pubInput" placeholder="PubKey (66 hex) или JSON из кошелька">
-          <input id="sigInput" placeholder="Signature (128 hex)">
-          <button id="verifyBtn">Проверить подпись и войти</button>
+          <div class="pill" id="pollStatus" style="margin:6px 0;">⏳ Жду свайп в кошельке...</div>
+          <details style="margin-top:6px;">
+            <summary class="muted" style="cursor:pointer;">Ручной ввод подписи (если с другого устройства)</summary>
+            <div id="challengeText" class="mono muted" style="margin:6px 0;"></div>
+            <input id="pubInput" placeholder="PubKey (66 hex) или JSON из кошелька">
+            <input id="sigInput" placeholder="Signature (128 hex)">
+            <button id="verifyBtn" class="sec">Проверить вручную</button>
+          </details>
         </div>
       </div>
 
       <div id="loggedInBox" class="hidden">
         <div style="font-size:1.1rem;font-weight:700;" id="meCallsign"></div>
         <div class="mono muted" id="mePub" style="margin:4px 0 8px;"></div>
-        <div class="pill" id="meBalance" style="margin-bottom:10px;">Баланс: —</div>
+        <div class="row" style="margin-bottom:10px;">
+          <span class="pill" id="meBalance">Ончейн: —</span>
+          <span class="pill" style="border-color:var(--gold);color:var(--gold);" id="meChips">🎰 Фишки: 0</span>
+        </div>
         <div class="row">
-          <button id="refreshMeBtn" class="sec">Обновить баланс</button>
+          <button id="refreshMeBtn" class="sec">Обновить</button>
           <button id="logoutBtn" class="sec">Выйти</button>
         </div>
       </div>
@@ -147,7 +175,7 @@
     <!-- Block Oracle Card -->
     <div class="card">
       <h2>2. Оракул последнего блока</h2>
-      <div class="muted">Детерминированный бросок удачи (0–100) и предсказание от реального хеша последнего блока. Новый блок = новый результат!</div>
+      <div class="muted">Детерминированный бросок удачи (0–100) от реального хеша последнего блока.</div>
       <div class="oracle-box">
         <div class="row" style="justify-content:space-between;">
           <span class="roll" id="oracleRoll">--</span>
@@ -160,7 +188,50 @@
     </div>
   </div>
 
-  <!-- Post composer -->
+  <!-- 5x5 Mini-Slots Arcade -->
+  <div class="card alt" style="margin-bottom:16px;">
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <h2>🎰 Мини-слоты 5×5 (12 линий выплат)</h2>
+        <div class="muted">5 строк + 5 столбцов + 2 диагонали • Provably-Fair от хеша блока • 1 RSRIA = 1000 фишек</div>
+      </div>
+      <div class="pill" style="border-color:var(--gold);color:var(--gold);" id="slotChipsBadge">Баланс: 0 фишек</div>
+    </div>
+
+    <div class="slots-wrap" id="slotsGrid"></div>
+
+    <div id="slotResultText" class="mono" style="text-align:center;min-height:22px;margin-bottom:10px;color:var(--gold);"></div>
+
+    <div class="row" style="justify-content:center;margin-bottom:12px;">
+      <label class="muted">Ставка:</label>
+      <select id="betSelect" style="width:auto;margin:0;">
+        <option value="10">10 фишек</option>
+        <option value="25" selected>25 фишек</option>
+        <option value="50">50 фишек</option>
+        <option value="100">100 фишек</option>
+      </select>
+      <button id="spinBtn" class="gold">🎰 КРУТИТЬ 5×5</button>
+    </div>
+
+    <div class="card" style="background:#0e1522;padding:12px;">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <div class="row">
+          <strong style="font-size:0.9rem;">Деп токенами RSRIA:</strong>
+          <input id="depAmountInput" value="0.1" style="width:90px;margin:0;" placeholder="0.1">
+          <button id="startDepBtn">⚡ Деп через кошелёк</button>
+          <button id="faucetBtn" class="sec">+100 тест-фишек</button>
+        </div>
+      </div>
+      <div id="depActiveBox" class="hidden" style="margin-top:10px;">
+        <div class="row">
+          <a id="depPayLink" class="btn gold" href="#">Открыть оплату в RosariaConnect (свайп)</a>
+          <span class="pill" id="depPollBadge">⏳ Жду подтверждение оплаты...</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wall composer -->
   <div class="card" style="margin-bottom:16px;">
     <h2>3. Стена сообщений</h2>
     <div class="stickers" id="stickerPicker">
@@ -180,7 +251,6 @@
     </div>
   </div>
 
-  <!-- Wall Feed -->
   <div id="wallFeed"></div>
 </div>
 
@@ -191,9 +261,10 @@ const state = {
   token: localStorage.getItem('rosaria_wall_token') || '',
   pubkey: '',
   challenge: '',
-  signUri: '',
   sticker: '🚀',
   tipPubKey: '',
+  authPollTimer: null,
+  depPollTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -203,7 +274,7 @@ function toast(msg) {
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3600);
 }
 
 async function api(path, opts = {}) {
@@ -219,6 +290,31 @@ function formatRsria(baseUnits) {
   return (Number(baseUnits || 0) / 1e12).toFixed(4) + ' RSRIA';
 }
 
+function renderSlotsGrid(grid, winCellsSet = new Set(), spinning = false) {
+  const wrap = $('slotsGrid');
+  wrap.innerHTML = '';
+  const syms = grid || [
+    ['🍒','⚡','💎','⛏️','🍒'],
+    ['🍋','🔥','👑','🔥','🍋'],
+    ['💎','⛏️','⚡','⛏️','💎'],
+    ['⚡','🍒','🔥','🍒','⚡'],
+    ['⛏️','💎','🍋','💎','⛏️'],
+  ];
+  for (let r = 0; r < 5; r++) {
+    for (let c = 0; c < 5; c++) {
+      const cell = document.createElement('div');
+      cell.className = 'slot-cell' + (spinning ? ' spin' : '') + (winCellsSet.has(`${r},${c}`) ? ' win' : '');
+      cell.textContent = syms[r][c];
+      wrap.appendChild(cell);
+    }
+  }
+}
+
+function updateChipsUI(chips) {
+  $('meChips').textContent = `🎰 Фишки: ${chips}`;
+  $('slotChipsBadge').textContent = `Баланс: ${chips} фишек`;
+}
+
 async function loadStatus() {
   try {
     const res = await api('/api/status');
@@ -232,7 +328,7 @@ async function loadStatus() {
       $('nodeDot').classList.remove('on');
       $('nodeBadge').textContent = `Нода офлайн (демо-режим)`;
     }
-  } catch (e) {
+  } catch {
     $('nodeBadge').textContent = 'Ошибка статуса';
   }
 }
@@ -242,6 +338,7 @@ async function loadMe() {
     $('loggedOutBox').classList.remove('hidden');
     $('loggedInBox').classList.add('hidden');
     $('postHint').textContent = 'Сначала войди через кошелёк или гостевой ключ.';
+    updateChipsUI(0);
     return;
   }
   try {
@@ -249,10 +346,11 @@ async function loadMe() {
     state.pubkey = me.pubkey;
     $('loggedOutBox').classList.add('hidden');
     $('loggedInBox').classList.remove('hidden');
-    $('meCallsign').textContent = me.callsign + (me.demo_key ? ' (гостевой ключ)' : ' ✓ Wallet');
+    $('meCallsign').textContent = me.callsign + (me.demo_key ? ' (гость)' : ' ✓ Wallet');
     $('mePub').textContent = me.pubkey;
-    $('meBalance').textContent = `Баланс: ${formatRsria(me.balance)} (${me.utxo_count} UTXO)`;
-    $('postHint').textContent = 'Подпись проверена — можно писать на стене!';
+    $('meBalance').textContent = `Ончейн: ${formatRsria(me.balance)} (${me.utxo_count} UTXO)`;
+    updateChipsUI(me.chips || 0);
+    $('postHint').textContent = 'Подпись проверена — можно писать и играть!';
   } catch {
     state.token = '';
     localStorage.removeItem('rosaria_wall_token');
@@ -269,7 +367,7 @@ async function loadOracle() {
     $('oracleFortune').textContent = o.fortune;
     $('oracleMeta').textContent = (o.seeded_live ? `Live Block #${o.block_height}: ` : 'Offline seed: ') + o.block_hash.slice(0, 24) + '...';
   } catch (e) {
-    $('oracleFortune').textContent = 'Не удалось опросить оракула: ' + e.message;
+    $('oracleFortune').textContent = 'Ошибка оракула: ' + e.message;
   }
 }
 
@@ -309,7 +407,7 @@ async function loadWall() {
         proof.textContent = `Tx verified @ #${p.gold_height}`;
         foot.appendChild(proof);
       } else if (!p.gold && state.tipPubKey) {
-        const payUri = `rosaria://pay?to=${state.tipPubKey}&amount=0.01&memo=${encodeURIComponent('wall:' + p.id)}`;
+        const payUri = `rosaria://pay?name=Rosaria+Wall+VIP&to=${state.tipPubKey}&amount=0.01&memo=${encodeURIComponent('wall:' + p.id)}`;
         const payLink = document.createElement('a');
         payLink.className = 'btn gold';
         payLink.href = payUri;
@@ -319,42 +417,53 @@ async function loadWall() {
         verifyBtn.className = 'sec';
         verifyBtn.textContent = 'Подтвердить TxID';
         verifyBtn.onclick = async () => {
-          const txid = prompt('Вставь 64-символьный TxID оплаты (проверим Merkle-пруф в ноде):');
+          const txid = prompt('Вставь 64-символьный TxID оплаты:');
           if (!txid) return;
           try {
             await api('/api/wall/boost', { method: 'POST', body: JSON.stringify({ post_id: p.id, txid }) });
-            toast('Пост подтверждён в блокчейне и стал GOLD VIP!');
+            toast('Пост подтверждён и стал GOLD VIP!');
             loadWall();
-          } catch (e) {
-            toast(e.message);
-          }
+          } catch (e) { toast(e.message); }
         };
         foot.append(payLink, verifyBtn);
       }
-
       card.append(head, body, foot);
       feed.appendChild(card);
     }
-  } catch (e) {
-    toast('Ошибка загрузки стены: ' + e.message);
-  }
+  } catch (e) { toast('Ошибка стены: ' + e.message); }
 }
 
-$('genChallengeBtn').onclick = async () => {
+$('oneClickConnectBtn').onclick = async () => {
   try {
     const res = await api('/api/auth/challenge', { method: 'POST' });
     state.challenge = res.challenge;
-    state.signUri = res.sign_uri;
+    $('connectDeepLink').href = res.connect_uri;
     $('signDeepLink').href = res.sign_uri;
-    $('challengeText').textContent = res.sign_uri;
+    $('challengeText').textContent = res.connect_uri;
     $('challengeBox').classList.remove('hidden');
-  } catch (e) { toast(e.message); }
-};
+    $('pollStatus').textContent = '⏳ Жду свайп в кошельке...';
 
-$('copySignUri').onclick = async () => {
-  if (!state.signUri) return;
-  await navigator.clipboard.writeText(state.signUri);
-  toast('URI скопирован — вставь в RosariaConnect');
+    clearInterval(state.authPollTimer);
+    state.authPollTimer = setInterval(async () => {
+      try {
+        const p = await api('/api/auth/poll?sid=' + encodeURIComponent(res.sid));
+        if (p.done) {
+          clearInterval(state.authPollTimer);
+          state.token = p.session_token;
+          localStorage.setItem('rosaria_wall_token', state.token);
+          $('challengeBox').classList.add('hidden');
+          toast('Авто-вход выполнен: ' + p.callsign);
+          await loadMe();
+          await loadOracle();
+        }
+      } catch {
+        clearInterval(state.authPollTimer);
+      }
+    }, 1500);
+
+    // Attempt automatic deep-link open on mobile browsers.
+    window.location.href = res.connect_uri;
+  } catch (e) { toast(e.message); }
 };
 
 $('pubInput').addEventListener('input', (e) => {
@@ -378,6 +487,7 @@ $('verifyBtn').onclick = async () => {
         signature: $('sigInput').value.trim(),
       }),
     });
+    clearInterval(state.authPollTimer);
     state.token = res.session_token;
     localStorage.setItem('rosaria_wall_token', state.token);
     toast('Вход выполнен: ' + res.callsign);
@@ -391,13 +501,15 @@ $('guestBtn').onclick = async () => {
     const res = await api('/api/auth/guest', { method: 'POST' });
     state.token = res.session_token;
     localStorage.setItem('rosaria_wall_token', state.token);
-    toast('Гостевой ключ создан и проверен: ' + res.callsign);
+    toast('Гостевой ключ создан: ' + res.callsign);
     await loadMe();
     await loadOracle();
   } catch (e) { toast(e.message); }
 };
 
 $('logoutBtn').onclick = () => {
+  clearInterval(state.authPollTimer);
+  clearInterval(state.depPollTimer);
   state.token = '';
   state.pubkey = '';
   localStorage.removeItem('rosaria_wall_token');
@@ -407,6 +519,79 @@ $('logoutBtn').onclick = () => {
 
 $('refreshMeBtn').onclick = loadMe;
 $('refreshOracleBtn').onclick = loadOracle;
+
+// --- 5x5 Slots Actions ---
+$('faucetBtn').onclick = async () => {
+  try {
+    const res = await api('/api/slots/faucet', { method: 'POST' });
+    updateChipsUI(res.chips);
+    toast('+100 тестовых фишек начислено!');
+  } catch (e) { toast(e.message); }
+};
+
+$('startDepBtn').onclick = async () => {
+  try {
+    const amount = $('depAmountInput').value.trim() || '0.1';
+    const res = await api('/api/slots/deposit/start', {
+      method: 'POST',
+      body: JSON.stringify({ amount }),
+    });
+    $('depPayLink').href = res.pay_uri;
+    $('depActiveBox').classList.remove('hidden');
+    $('depPollBadge').textContent = `⏳ Жду свайп оплаты ${res.amount} RSRIA (+${res.chips} фишек)...`;
+
+    clearInterval(state.depPollTimer);
+    state.depPollTimer = setInterval(async () => {
+      try {
+        const p = await api('/api/slots/deposit/poll?dep=' + encodeURIComponent(res.dep_id));
+        if (p.credited) {
+          clearInterval(state.depPollTimer);
+          updateChipsUI(p.chips);
+          $('depActiveBox').classList.add('hidden');
+          toast(`Деп зачислен: +${p.added} фишек (tx ${p.txid.slice(0, 10)}...)`);
+        }
+      } catch {
+        clearInterval(state.depPollTimer);
+      }
+    }, 1500);
+
+    window.location.href = res.pay_uri;
+  } catch (e) { toast(e.message); }
+};
+
+$('spinBtn').onclick = async () => {
+  const bet = Number($('betSelect').value);
+  $('spinBtn').disabled = true;
+  $('slotResultText').textContent = 'Крутим барабаны 5×5...';
+  renderSlotsGrid(null, new Set(), true);
+  try {
+    await new Promise((r) => setTimeout(r, 260));
+    const res = await api('/api/slots/spin', {
+      method: 'POST',
+      body: JSON.stringify({ bet }),
+    });
+    const winSet = new Set();
+    for (const w of res.wins || []) {
+      for (const [r, c] of w.cells || []) {
+        winSet.add(`${r},${c}`);
+      }
+    }
+    renderSlotsGrid(res.grid, winSet, false);
+    updateChipsUI(res.balance);
+    if (res.total_win > 0) {
+      const summary = res.wins.map((w) => `${w.name}: ${w.symbol}×${w.count} (+${w.payout})`).join(' • ');
+      $('slotResultText').textContent = `🎉 ВЫИГРЫШ +${res.total_win} фишек! ${summary}`;
+    } else {
+      $('slotResultText').textContent = `Мимо (-${res.bet} фишек). Proof: ${res.proof_hash.slice(0, 14)}...`;
+    }
+  } catch (e) {
+    renderSlotsGrid(null, new Set(), false);
+    $('slotResultText').textContent = e.message;
+    toast(e.message);
+  } finally {
+    $('spinBtn').disabled = false;
+  }
+};
 
 document.querySelectorAll('.stk').forEach((btn) => {
   btn.onclick = () => {
@@ -431,6 +616,7 @@ $('postBtn').onclick = async () => {
 };
 
 (async () => {
+  renderSlotsGrid();
   await loadStatus();
   await loadMe();
   await loadOracle();

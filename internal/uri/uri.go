@@ -38,6 +38,7 @@ type Request struct {
 	Action    string `json:"action"`
 	Name      string `json:"name,omitempty"`
 	RPC       string `json:"rpc,omitempty"`
+	Token     string `json:"token,omitempty"`
 	Relay     string `json:"relay,omitempty"`
 	Callback  string `json:"callback,omitempty"`
 	Scope     string `json:"scope,omitempty"`
@@ -70,8 +71,10 @@ func Parse(raw string) (Request, error) {
 	case ActionConnect:
 		req.Name = strings.TrimSpace(q.Get("name"))
 		req.RPC = strings.TrimSpace(q.Get("rpc"))
+		req.Token = strings.TrimSpace(q.Get("token"))
 		req.Relay = strings.TrimSpace(q.Get("relay"))
 		req.Callback = strings.TrimSpace(q.Get("callback"))
+		req.Challenge = strings.TrimSpace(q.Get("challenge"))
 		req.Scope = strings.ToLower(strings.TrimSpace(q.Get("scope")))
 		if req.Scope == "" {
 			req.Scope = "read"
@@ -84,6 +87,7 @@ func Parse(raw string) (Request, error) {
 		}
 
 	case ActionPay:
+		req.Name = strings.TrimSpace(q.Get("name"))
 		req.To = strings.TrimSpace(q.Get("to"))
 		if _, err := crypto.ParsePubKeyHex(req.To); err != nil {
 			return Request{}, fmt.Errorf("%w: invalid recipient pubkey: %v", ErrInvalidParams, err)
@@ -104,6 +108,7 @@ func Parse(raw string) (Request, error) {
 			req.Fee = f
 		}
 		req.Memo = q.Get("memo")
+		req.Callback = strings.TrimSpace(q.Get("callback"))
 
 	case ActionChat:
 		req.To = strings.TrimSpace(q.Get("to"))
@@ -114,6 +119,7 @@ func Parse(raw string) (Request, error) {
 		req.Text = q.Get("text")
 
 	case ActionSign:
+		req.Name = strings.TrimSpace(q.Get("name"))
 		req.Challenge = strings.TrimSpace(q.Get("challenge"))
 		req.Callback = strings.TrimSpace(q.Get("callback"))
 		if req.Challenge == "" {

@@ -23,6 +23,10 @@ struct RosariaConnectApp: App {
                             .tag(3)
                     }
                     .tint(Theme.accent)
+                    .sheet(item: $repo.pendingLink) { link in
+                        ActionConfirmSheet(link: link)
+                            .environmentObject(repo)
+                    }
                 } else {
                     OnboardingView()
                 }

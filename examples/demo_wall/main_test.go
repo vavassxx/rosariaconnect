@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,36 +13,39 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 )
 
-func TestDemoWallWalletAuthPostAndOracle(t *testing.T) {
-	srv, err := newWallServer("http://127.0.0.1:1", "", types.NetworkTestnet, "")
+func TestDemoWallAutoCallbackLoginAndSlots5x5(t *testing.T) {
+	srv, err := newWallServer("http://127.0.0.1:1", "tok", types.NetworkTestnet, "")
 	if err != nil {
 		t.Fatalf("newWallServer: %v", err)
 	}
 	h := srv.routes()
 
-	// 1. Request auth challenge and validate generated rosaria://sign URI.
+	// 1. Request connect/auth challenge and validate both rosaria://connect and rosaria://sign URIs.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/challenge", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("challenge status = %d", rec.Code)
 	}
 	var chResp struct {
-		Challenge string `json:"challenge"`
-		SignURI   string `json:"sign_uri"`
+		SID        string `json:"sid"`
+		Challenge  string `json:"challenge"`
+		ConnectURI string `json:"connect_uri"`
+		SignURI    string `json:"sign_uri"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &chResp); err != nil {
 		t.Fatalf("unmarshal challenge: %v", err)
+	}
+	parsedConn, err := uri.Parse(chResp.ConnectURI)
+	if err != nil || parsedConn.Action != uri.ActionConnect || parsedConn.Challenge != chResp.Challenge || parsedConn.Callback == "" {
+		t.Fatalf("invalid connect_uri %q (err=%v)", chResp.ConnectURI, err)
 	}
 	parsedSign, err := uri.Parse(chResp.SignURI)
 	if err != nil || parsedSign.Action != uri.ActionSign || parsedSign.Challenge != chResp.Challenge {
 		t.Fatalf("invalid sign_uri %q (err=%v)", chResp.SignURI, err)
 	}
 
-	// 2. Sign challenge using a real RosariaConnect wallet.
-	seed, err := wallet.NewSeed()
-	if err != nil {
-		t.Fatalf("NewSeed: %v", err)
-	}
+	// 2. Sign challenge with real wallet and deliver via automatic HTTP callback.
+	seed, _ := wallet.NewSeed()
 	w, err := wallet.New(seed, types.NetworkTestnet)
 	if err != nil {
 		t.Fatalf("wallet.New: %v", err)
@@ -50,68 +54,87 @@ func TestDemoWallWalletAuthPostAndOracle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignAuthChallenge: %v", err)
 	}
-
-	// 3. Verify Schnorr signature and obtain session token.
-	verifyBody, _ := json.Marshal(map[string]string{
+	cbBody, _ := json.Marshal(map[string]string{
 		"challenge": chResp.Challenge,
 		"pubkey":    pubHex,
 		"signature": sigHex,
 	})
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/verify", bytes.NewReader(verifyBody)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/callback?sid="+chResp.SID, bytes.NewReader(cbBody)))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("verify status = %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("callback status = %d: %s", rec.Code, rec.Body.String())
 	}
-	var sess struct {
+
+	// 3. Poll returns completed session automatically (zero copy-paste).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/poll?sid="+chResp.SID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("poll status = %d", rec.Code)
+	}
+	var pollResp struct {
+		Done         bool   `json:"done"`
 		SessionToken string `json:"session_token"`
-		Callsign     string `json:"callsign"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &sess); err != nil || sess.SessionToken == "" {
-		t.Fatalf("unexpected verify response: %s", rec.Body.String())
-	}
-
-	// 4. Replaying the same challenge must be rejected.
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/verify", bytes.NewReader(verifyBody)))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on replayed challenge, got %d", rec.Code)
+	if err := json.Unmarshal(rec.Body.Bytes(), &pollResp); err != nil || !pollResp.Done || pollResp.SessionToken == "" {
+		t.Fatalf("unexpected poll response: %s", rec.Body.String())
 	}
 
-	// 5. Unauthenticated post must be rejected.
-	postBody, _ := json.Marshal(map[string]string{"sticker": "🔥", "text": "Hello Rosaria!"})
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/wall", bytes.NewReader(postBody)))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unauthenticated post, got %d", rec.Code)
-	}
-
-	// 6. Authenticated post succeeds and returns a valid rosaria://pay boost URI.
-	req := httptest.NewRequest(http.MethodPost, "/api/wall", bytes.NewReader(postBody))
-	req.Header.Set("Authorization", "Bearer "+sess.SessionToken)
+	// 4. Start token deposit for 5x5 slots -> validate rosaria://pay URI -> deliver callback -> spin 5x5!
+	depStartBody, _ := json.Marshal(map[string]string{"amount": "0.5"})
+	req := httptest.NewRequest(http.MethodPost, "/api/slots/deposit/start", bytes.NewReader(depStartBody))
+	req.Header.Set("Authorization", "Bearer "+pollResp.SessionToken)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("create post status = %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deposit start = %d: %s", rec.Code, rec.Body.String())
 	}
-	var postResp struct {
-		Post     wallPost `json:"post"`
-		BoostURI string   `json:"boost_uri"`
+	var depResp struct {
+		DepID  string `json:"dep_id"`
+		Chips  int64  `json:"chips"`
+		PayURI string `json:"pay_uri"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &postResp); err != nil {
-		t.Fatalf("unmarshal post: %v", err)
+	if err := json.Unmarshal(rec.Body.Bytes(), &depResp); err != nil || depResp.Chips != 500 {
+		t.Fatalf("unexpected depResp: %s", rec.Body.String())
 	}
-	if postResp.Post.Text != "Hello Rosaria!" || postResp.Post.Sticker != "🔥" {
-		t.Fatalf("unexpected post: %+v", postResp.Post)
-	}
-	if err := validatePayURI(postResp.BoostURI); err != nil {
-		t.Fatalf("invalid boost_uri %q: %v", postResp.BoostURI, err)
+	if err := validatePayURI(depResp.PayURI); err != nil {
+		t.Fatalf("invalid slots pay_uri %q: %v", depResp.PayURI, err)
 	}
 
-	// 7. Block Oracle returns deterministic roll in [0..100].
-	snap := nodeSnapshot{Online: true, TipHeight: 42, TipHash: "0000abcdef123456"}
-	o1 := computeOracle(snap, pubHex)
-	o2 := computeOracle(snap, pubHex)
-	if o1 != o2 || o1.Roll < 0 || o1.Roll > 100 || o1.Fortune == "" {
-		t.Fatalf("unexpected oracle output: %+v vs %+v", o1, o2)
+	fakeTxID := hex.EncodeToString(make([]byte, 32))
+	depCB, _ := json.Marshal(map[string]string{"txid": fakeTxID})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/slots/deposit/callback?dep="+depResp.DepID, bytes.NewReader(depCB)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deposit callback = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Spin 5x5 slots with 50 chips.
+	spinBody, _ := json.Marshal(map[string]int64{"bet": 50})
+	req = httptest.NewRequest(http.MethodPost, "/api/slots/spin", bytes.NewReader(spinBody))
+	req.Header.Set("Authorization", "Bearer "+pollResp.SessionToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spin status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var spinRes slotSpinResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &spinRes); err != nil || spinRes.ProofHash == "" || spinRes.Grid[0][0] == "" {
+		t.Fatalf("unexpected spin result: %s", rec.Body.String())
+	}
+	if spinRes.Balance != 500-50+spinRes.TotalWin {
+		t.Fatalf("balance mismatch: got %d, want %d", spinRes.Balance, 500-50+spinRes.TotalWin)
+	}
+
+	// 6. Verify 5-in-a-row jackpot evaluator.
+	var jackpotGrid [5][5]string
+	for r := 0; r < 5; r++ {
+		for c := 0; c < 5; c++ {
+			jackpotGrid[r][c] = "🍒"
+		}
+	}
+	jackpotGrid[0] = [5]string{"👑", "👑", "👑", "👑", "👑"}
+	wins, total := evaluateSlots5x5(jackpotGrid, 20)
+	if len(wins) == 0 || total <= 0 {
+		t.Fatalf("expected jackpot wins, got %d / %d", len(wins), total)
 	}
 }

@@ -23,14 +23,20 @@ struct AppNotification: Identifiable {
     var unread: Bool = true
 }
 
-struct RosariaLink {
+struct RosariaLink: Identifiable {
+    let id = UUID()
     let action: String
     let name: String
     let rpc: String
+    let token: String
     let relay: String
+    let callback: String
+    let scope: String
     let to: String
     let amount: String
+    let assetId: String
     let fee: Int64
+    let memo: String
     let text: String
     let challenge: String
 }

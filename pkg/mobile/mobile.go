@@ -3,13 +3,17 @@
 package mobile
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -627,6 +631,29 @@ func SignChallengeJSON(backupJSON []byte, passphrase, challenge string) (string,
 		return "", err
 	}
 	return string(b), nil
+}
+
+// PostCallbackJSON posts a signed challenge or payment receipt JSON to a rosaria:// callback URL.
+func PostCallbackJSON(callbackURL, payloadJSON string) error {
+	u, err := url.Parse(strings.TrimSpace(callbackURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("mobile: callback URL must be http:// or https://")
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, u.String(), bytes.NewBufferString(payloadJSON))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("mobile: callback rejected with HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 type nodeRelayHandle struct {
