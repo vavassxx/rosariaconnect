@@ -249,11 +249,21 @@ class ChatThreadFragment : Fragment() {
                         if (idx >= 0) name = c.getString(idx) ?: name
                     }
                 }
-                val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Cannot read selected file")
-                require(bytes.size <= MessengerRepository.MAX_ATTACHMENT_BYTES) {
-                    "File is ${bytes.size / 1024} KiB (max 1024 KiB)"
-                }
+                val bytes = resolver.openInputStream(uri)?.use { stream ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MessengerRepository.MAX_ATTACHMENT_BYTES) {
+                            error("File exceeds 1 MiB attachment limit")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: error("Cannot read selected file")
                 repo.sendAttachment(chatId, name, mime, bytes)
                 repo.listMessages(chatId)
             },

@@ -273,13 +273,27 @@ struct ChatThreadView: View {
             case .success(let url):
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
+                do {
+                    if let sz = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                       sz > MessengerRepository.maxAttachmentBytes {
+                        errorMsg = "File exceeds 1 MiB attachment limit"
+                        return
+                    }
+                    let fh = try FileHandle(forReadingFrom: url)
+                    defer { try? fh.close() }
+                    let data = try fh.read(upToCount: MessengerRepository.maxAttachmentBytes + 1) ?? Data()
+                    if data.count > MessengerRepository.maxAttachmentBytes {
+                        errorMsg = "File exceeds 1 MiB attachment limit"
+                        return
+                    }
                     repo.sendAttachment(chatId: chat.chatId, filename: url.lastPathComponent, mimeType: "application/octet-stream", data: data) { res in
                         switch res {
                         case .success(let list): messages = list; errorMsg = ""
                         case .failure(let err): errorMsg = err.localizedDescription
                         }
                     }
+                } catch {
+                    errorMsg = "Read failed: \(error.localizedDescription)"
                 }
             case .failure(let err):
                 errorMsg = err.localizedDescription

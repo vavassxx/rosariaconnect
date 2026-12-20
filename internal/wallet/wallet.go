@@ -412,12 +412,30 @@ func (w *Wallet) Sync(src ChainSource, pool *mempool.Pool) error {
 	if len(w.scannedHashes) > 0 {
 		startH = w.scannedHeight + 1
 	}
+	prunedSeen := false
 	for h := startH; h <= tipH; h++ {
 		if err := w.scanBlockLocked(src, h); err != nil {
 			if errors.Is(err, storage.ErrBlockPruned) {
+				prunedSeen = true
 				continue
 			}
 			return err
+		}
+	}
+
+	// If historical blocks were pruned (or on a reorg over a pruned store), hydrate UTXOs directly
+	// from the authoritative UTXO set when supported by src so pre-prune balances are never lost.
+	if prunedSeen {
+		type utxoLister interface {
+			ListUTXOsForPubKey(pub [crypto.PubKeySize]byte) []ledger.OwnedUTXO
+		}
+		if lister, ok := src.(utxoLister); ok {
+			clear(w.utxos)
+			for pub := range w.keys {
+				for _, owned := range lister.ListUTXOsForPubKey(pub) {
+					w.utxos[owned.OutPoint] = owned.Entry
+				}
+			}
 		}
 	}
 

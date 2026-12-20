@@ -55,7 +55,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         fragmentContainer = FrameLayout(this).apply {
-            id = View.generateViewId()
+            id = R.id.fragment_container
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -97,6 +97,8 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null) {
             captureDeepLink(intent)
             if (repo.isUnlocked()) onWalletReady() else showOnboarding()
+        } else if (!repo.isUnlocked()) {
+            showOnboarding()
         }
     }
 

@@ -677,6 +677,46 @@ func (s *Store) GetBlockByHash(h types.Hash) (types.Block, error) {
 	return blk, nil
 }
 
+// GetHeaderByHeight loads a main-chain block header at height even when its block body was pruned.
+func (s *Store) GetHeaderByHeight(height uint64) (types.BlockHeader, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var raw []byte
+	err := s.db.QueryRow(`SELECT raw FROM block_index WHERE height = ? AND in_main = 1`, encodeUint64(height)).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return types.BlockHeader{}, ErrNotFound
+	}
+	if err != nil {
+		return types.BlockHeader{}, err
+	}
+	var blk types.Block
+	if err := blk.UnmarshalCanonical(raw); err != nil {
+		return types.BlockHeader{}, err
+	}
+	return blk.Header, nil
+}
+
+// GetHeaderByHash loads any indexed block header by hash even when its block body was pruned.
+func (s *Store) GetHeaderByHash(h types.Hash) (types.BlockHeader, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var raw []byte
+	err := s.db.QueryRow(`SELECT raw FROM block_index WHERE hash = ?`, h[:]).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return types.BlockHeader{}, ErrNotFound
+	}
+	if err != nil {
+		return types.BlockHeader{}, err
+	}
+	var blk types.Block
+	if err := blk.UnmarshalCanonical(raw); err != nil {
+		return types.BlockHeader{}, err
+	}
+	return blk.Header, nil
+}
+
 func configurePragmas(db *sql.DB) error {
 	pragmas := []string{
 		`PRAGMA journal_mode=WAL;`,

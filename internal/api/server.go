@@ -261,7 +261,16 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+const maxWSSubscribers = 256
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	s.subMu.Lock()
+	atLimit := s.closed || len(s.subs) >= maxWSSubscribers
+	s.subMu.Unlock()
+	if atLimit {
+		http.Error(w, "too many websocket subscribers", http.StatusServiceUnavailable)
+		return
+	}
 	topic := r.URL.Query().Get("topic")
 	if topic != "blocks" && topic != "services" {
 		topic = "all"
@@ -270,9 +279,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	c.SetReadLimit(4096)
 	cl := &wsClient{conn: c, topic: topic}
 	s.subMu.Lock()
-	if s.closed {
+	if s.closed || len(s.subs) >= maxWSSubscribers {
 		s.subMu.Unlock()
 		_ = c.Close()
 		return
@@ -352,7 +362,48 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 			"p2p_addrs":      p2pAddrs,
 		}, nil
 
-	case "GetBlock", "GetBlockHeader":
+	case "GetBlockHeader":
+		var p struct {
+			Height *uint64 `json:"height"`
+			Hash   string  `json:"hash"`
+		}
+		if len(params) > 0 {
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, &RPCError{Code: -32602, Message: err.Error()}
+			}
+		}
+		var hdr types.BlockHeader
+		var err error
+		if p.Hash != "" {
+			rawH, decErr := hex.DecodeString(p.Hash)
+			if decErr != nil || len(rawH) != 32 {
+				return nil, &RPCError{Code: -32602, Message: "invalid 32-byte block hash"}
+			}
+			var h types.Hash
+			copy(h[:], rawH)
+			hdr, err = s.store.GetHeaderByHash(h)
+		} else if p.Height != nil {
+			hdr, err = s.store.GetHeaderByHeight(*p.Height)
+		} else {
+			tipH, _ := s.store.Tip()
+			hdr, err = s.store.GetHeaderByHeight(tipH)
+		}
+		if err != nil {
+			return nil, &RPCError{Code: -32004, Message: err.Error()}
+		}
+		bh := hdr.Hash()
+		return map[string]any{
+			"hash":          hex.EncodeToString(bh[:]),
+			"height":        hdr.Height,
+			"previous_hash": hex.EncodeToString(hdr.PreviousHash[:]),
+			"merkle_root":   hex.EncodeToString(hdr.MerkleRoot[:]),
+			"timestamp":     hdr.Timestamp,
+			"bits":          hdr.Bits,
+			"nonce":         hdr.Nonce,
+			"raw_hex":       hex.EncodeToString(hdr.MarshalCanonical()),
+		}, nil
+
+	case "GetBlock":
 		var p struct {
 			Height *uint64 `json:"height"`
 			Hash   string  `json:"hash"`
@@ -558,11 +609,11 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 			if h < p.FromHeight || h > tipH {
 				break
 			}
-			blk, err := s.store.GetBlockByHeight(h)
+			hdr, err := s.store.GetHeaderByHeight(h)
 			if err != nil {
 				break
 			}
-			headers = append(headers, hex.EncodeToString(blk.Header.MarshalCanonical()))
+			headers = append(headers, hex.EncodeToString(hdr.MarshalCanonical()))
 		}
 		return map[string]any{"headers": headers}, nil
 

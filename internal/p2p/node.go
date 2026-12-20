@@ -84,9 +84,39 @@ type Node struct {
 	syncing    map[peer.ID]bool
 	banScores  map[peer.ID]int
 	banned     map[peer.ID]time.Time
+	onBlock    func(*types.Block)
+
+	streamSem chan struct{}
+	powSem    chan struct{}
 
 	blocksReceived atomic.Uint64
 	txsReceived    atomic.Uint64
+}
+
+// SetOnBlock registers an optional callback invoked whenever a new block is accepted via P2P.
+func (n *Node) SetOnBlock(fn func(*types.Block)) {
+	n.mu.Lock()
+	n.onBlock = fn
+	n.mu.Unlock()
+}
+
+func (n *Node) notifyBlock(blk *types.Block) {
+	n.mu.Lock()
+	cb := n.onBlock
+	n.mu.Unlock()
+	if cb != nil {
+		cb(blk)
+	}
+}
+
+func (n *Node) checkPoW(h *types.BlockHeader) error {
+	select {
+	case n.powSem <- struct{}{}:
+		defer func() { <-n.powSem }()
+	case <-n.ctx.Done():
+		return n.ctx.Err()
+	}
+	return pow.CheckWith(h, n.cfg.PoWFunc)
 }
 
 // NewNode creates and starts a libp2p Node bound to store and pool.
@@ -124,6 +154,8 @@ func NewNode(parentCtx context.Context, cfg Config, store *storage.Store, pool *
 		syncing:    make(map[peer.ID]bool),
 		banScores:  make(map[peer.ID]int),
 		banned:     make(map[peer.ID]time.Time),
+		streamSem:  make(chan struct{}, 32),
+		powSem:     make(chan struct{}, 4),
 	}
 
 	h.SetStreamHandler(n.proto, n.handleStream)
@@ -274,6 +306,13 @@ func (n *Node) handleStream(s network.Stream) {
 		_ = s.Reset()
 		return
 	}
+	select {
+	case n.streamSem <- struct{}{}:
+		defer func() { <-n.streamSem }()
+	default:
+		_ = s.Reset()
+		return
+	}
 
 	_ = s.SetReadDeadline(time.Now().Add(streamTimeout))
 	msgType, payload, err := readFrame(s)
@@ -337,8 +376,10 @@ func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
 		return
 	}
 
-	if err := pow.CheckWith(&blk.Header, n.cfg.PoWFunc); err != nil {
-		n.penalize(pid, 100)
+	if err := n.checkPoW(&blk.Header); err != nil {
+		if n.ctx.Err() == nil {
+			n.penalize(pid, 100)
+		}
 		return
 	}
 
@@ -366,6 +407,7 @@ func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
 	n.blocksReceived.Add(1)
 	n.pool.RemoveConfirmed(blk.Transactions)
 	n.pool.Revalidate(n.store)
+	n.notifyBlock(&blk)
 	n.gossip(msgNewBlock, payload, pid)
 }
 
@@ -445,6 +487,7 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 		}
 	}
 
+	hasRewound := false
 	for fromH <= peerHeight {
 		batchCtx, batchCancel := context.WithTimeout(n.ctx, 30*time.Second)
 		s2, err := n.host.NewStream(batchCtx, pid, n.proto)
@@ -467,7 +510,7 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 			return
 		}
 		blocks, err := decodeBlocksBatch(bPayload)
-		if err != nil {
+		if err != nil || len(blocks) > syncBatchLimit {
 			n.penalize(pid, 50)
 			return
 		}
@@ -476,17 +519,24 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 		}
 		rewound := false
 		for i := range blocks {
-			if err := pow.CheckWith(&blocks[i].Header, n.cfg.PoWFunc); err != nil {
-				n.penalize(pid, 100)
+			if blocks[i].Header.Height != fromH+uint64(i) {
+				n.penalize(pid, 50)
+				return
+			}
+			if err := n.checkPoW(&blocks[i].Header); err != nil {
+				if n.ctx.Err() == nil {
+					n.penalize(pid, 100)
+				}
 				return
 			}
 			err := n.store.ApplyBlock(&blocks[i], n.cfg.BlockReward)
 			if errors.Is(err, storage.ErrDuplicateBlock) {
 				continue
 			}
-			if errors.Is(err, storage.ErrInvalidChainLink) && fromH > 1 {
-				// Deeper fork than 16 blocks: rewind to 1 without advancing fromH.
+			if errors.Is(err, storage.ErrInvalidChainLink) && fromH > 1 && !hasRewound {
+				// Deeper fork than 16 blocks: rewind to 1 at most once per sync session.
 				fromH = 1
+				hasRewound = true
 				rewound = true
 				break
 			}
@@ -497,9 +547,14 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 			n.blocksReceived.Add(1)
 			n.pool.RemoveConfirmed(blocks[i].Transactions)
 			n.pool.Revalidate(n.store)
+			n.notifyBlock(&blocks[i])
 		}
 		if !rewound {
-			fromH += uint64(len(blocks))
+			nextH := fromH + uint64(len(blocks))
+			if nextH <= fromH {
+				return
+			}
+			fromH = nextH
 		}
 	}
 }
@@ -527,16 +582,18 @@ func decodeStatus(b []byte) (uint64, types.Hash, *big.Int, error) {
 
 func (n *Node) encodeBlocksBatch(fromH uint64, limit uint32) []byte {
 	var items [][]byte
+	totalLen := 4
 	for i := uint32(0); i < limit; i++ {
 		blk, err := n.store.GetBlockByHeight(fromH + uint64(i))
 		if err != nil {
 			break
 		}
-		items = append(items, blk.MarshalCanonical())
-	}
-	totalLen := 4
-	for _, it := range items {
-		totalLen += 4 + len(it)
+		raw := blk.MarshalCanonical()
+		if len(items) > 0 && totalLen+4+len(raw) > maxP2PMsgSize-1 {
+			break
+		}
+		items = append(items, raw)
+		totalLen += 4 + len(raw)
 	}
 	buf := make([]byte, 4, totalLen)
 	binary.LittleEndian.PutUint32(buf[:4], uint32(len(items)))

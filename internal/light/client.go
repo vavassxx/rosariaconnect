@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -130,7 +131,8 @@ func (c *Client) ApplyHeader(h types.BlockHeader) error {
 	return nil
 }
 
-// SyncFromRPC downloads and verifies headers from a Core API node without downloading block bodies.
+// SyncFromRPC downloads and verifies headers from a Core API node without downloading block bodies,
+// automatically recovering via common-ancestor verification if the upstream node reorganized.
 func (c *Client) SyncFromRPC(ctx context.Context, rpc *rosaria.Client) error {
 	info, err := rpc.GetNetworkInfo(ctx)
 	if err != nil {
@@ -140,12 +142,20 @@ func (c *Client) SyncFromRPC(ctx context.Context, rpc *rosaria.Client) error {
 		return fmt.Errorf("%w: remote network %d != %d", ErrNetworkMismatch, info.NetworkID, c.networkID)
 	}
 
+	tipH, tipHash := c.Tip()
+	if tipH == info.TipHeight && strings.EqualFold(hex.EncodeToString(tipHash[:]), info.TipHash) {
+		return nil
+	}
+	if tipH >= info.TipHeight {
+		return c.reorgFromRPC(ctx, rpc, info.TipHeight)
+	}
+
 	for {
-		tipH, _ := c.Tip()
-		if tipH >= info.TipHeight {
+		curH, _ := c.Tip()
+		if curH >= info.TipHeight {
 			break
 		}
-		hexHeaders, err := rpc.GetHeaders(ctx, tipH+1, 64)
+		hexHeaders, err := rpc.GetHeaders(ctx, curH+1, 64)
 		if err != nil {
 			return err
 		}
@@ -162,9 +172,96 @@ func (c *Client) SyncFromRPC(ctx context.Context, rpc *rosaria.Client) error {
 				return err
 			}
 			if err := c.ApplyHeader(hdr); err != nil {
+				if errors.Is(err, ErrInvalidHeader) {
+					return c.reorgFromRPC(ctx, rpc, info.TipHeight)
+				}
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (c *Client) reorgFromRPC(ctx context.Context, rpc *rosaria.Client, remoteTip uint64) error {
+	c.mu.RLock()
+	localHeaders := make([]types.BlockHeader, len(c.headers))
+	copy(localHeaders, c.headers)
+	localWork := new(big.Int).Set(c.cumWork)
+	c.mu.RUnlock()
+
+	probe := uint64(len(localHeaders) - 1)
+	if remoteTip < probe {
+		probe = remoteTip
+	}
+	lca := uint64(0)
+	for probe > 0 {
+		hh, err := rpc.GetHeaders(ctx, probe, 1)
+		if err != nil {
+			return err
+		}
+		if len(hh) == 1 {
+			raw, err := hex.DecodeString(hh[0])
+			if err != nil {
+				return err
+			}
+			var hdr types.BlockHeader
+			if err := hdr.UnmarshalCanonical(raw); err != nil {
+				return err
+			}
+			if hdr.Hash() == localHeaders[probe].Hash() {
+				lca = probe
+				break
+			}
+		}
+		probe--
+	}
+
+	// Build staged client starting at the common ancestor and verify the replacement suffix.
+	stagedWork := new(big.Int)
+	for i := uint64(0); i <= lca; i++ {
+		w, err := pow.BlockWork(localHeaders[i].Bits)
+		if err != nil {
+			return err
+		}
+		stagedWork.Add(stagedWork, w)
+	}
+	staged := &Client{
+		networkID: c.networkID,
+		powFn:     c.powFn,
+		daaParams: c.daaParams,
+		headers:   append([]types.BlockHeader(nil), localHeaders[:lca+1]...),
+		cumWork:   stagedWork,
+	}
+	cur := lca
+	for cur < remoteTip {
+		hexHeaders, err := rpc.GetHeaders(ctx, cur+1, 64)
+		if err != nil {
+			return err
+		}
+		if len(hexHeaders) == 0 {
+			break
+		}
+		for _, hh := range hexHeaders {
+			raw, err := hex.DecodeString(hh)
+			if err != nil {
+				return err
+			}
+			var hdr types.BlockHeader
+			if err := hdr.UnmarshalCanonical(raw); err != nil {
+				return err
+			}
+			if err := staged.ApplyHeader(hdr); err != nil {
+				return err
+			}
+			cur = hdr.Height
+		}
+	}
+
+	if staged.cumWork.Cmp(localWork) > 0 {
+		c.mu.Lock()
+		c.headers = staged.headers
+		c.cumWork = staged.cumWork
+		c.mu.Unlock()
 	}
 	return nil
 }

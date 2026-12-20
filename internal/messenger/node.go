@@ -25,6 +25,7 @@ const ProtocolID = protocol.ID("/rosaria/messenger/1.0.0")
 
 const (
 	maxMsgSize         = 4 * 1024 * 1024
+	maxRelayTotalBytes = 64 * 1024 * 1024
 	streamDeadline     = 10 * time.Second
 	defaultTTL         = 24 * time.Hour
 	maxRelayTTL        = 7 * 24 * time.Hour
@@ -74,10 +75,11 @@ type Node struct {
 	cfg    Config
 	idPub  [crypto.PubKeySize]byte
 
-	mu    sync.Mutex
-	inbox []DecryptedMessage
-	seen  map[[32]byte]struct{}
-	relay map[[crypto.PubKeySize]byte][]Envelope
+	mu         sync.Mutex
+	inbox      []DecryptedMessage
+	seen       map[[32]byte]struct{}
+	relay      map[[crypto.PubKeySize]byte][]Envelope
+	relayBytes int64
 }
 
 // NewNode starts a messenger libp2p node (separate from L1 chain P2P).
@@ -269,6 +271,10 @@ func (n *Node) handleStream(s network.Stream) {
 	}
 	switch typ {
 	case cmdDeliver:
+		if len(payload) > maxMsgSize-64 {
+			_ = writePacket(s, cmdAck, []byte("toolarge"))
+			return
+		}
 		var env Envelope
 		if err := json.Unmarshal(payload, &env); err != nil {
 			_ = writePacket(s, cmdAck, []byte("bad"))
@@ -357,45 +363,77 @@ func (n *Node) acceptEnvelope(env Envelope) bool {
 	return true
 }
 
+func envelopeApproxSize(e Envelope) int64 {
+	return int64(len(e.Ciphertext))*4/3 + 512
+}
+
+func (n *Node) pruneExpiredRelayLocked(now int64) {
+	for k, list := range n.relay {
+		kept := list[:0]
+		for _, e := range list {
+			if e.ExpiresAt > now {
+				kept = append(kept, e)
+			} else {
+				n.relayBytes -= envelopeApproxSize(e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(n.relay, k)
+		} else {
+			n.relay[k] = kept
+		}
+	}
+	if n.relayBytes < 0 {
+		n.relayBytes = 0
+	}
+}
+
 func (n *Node) storeForRelay(env Envelope) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	now := time.Now().Unix()
+	envSz := envelopeApproxSize(env)
+	if n.relayBytes+envSz > maxRelayTotalBytes || (len(n.relay) >= maxRelayRecipients && n.relay[env.RecipientPub] == nil) {
+		n.pruneExpiredRelayLocked(now)
+	}
 	if _, exists := n.relay[env.RecipientPub]; !exists && len(n.relay) >= maxRelayRecipients {
-		// Evict expired envelopes across all recipients before rejecting.
-		for k, list := range n.relay {
-			kept := list[:0]
-			for _, e := range list {
-				if e.ExpiresAt > now {
-					kept = append(kept, e)
-				}
-			}
-			if len(kept) == 0 {
-				delete(n.relay, k)
-			} else {
-				n.relay[k] = kept
-			}
-		}
-		if len(n.relay) >= maxRelayRecipients {
-			return false
-		}
+		return false
 	}
 	q := n.relay[env.RecipientPub]
-	// Prune expired entries first.
+	// Prune expired entries first and deduplicate.
 	filtered := q[:0]
+	dup := false
 	for _, e := range q {
 		if e.ExpiresAt > now {
 			if e.MsgID == env.MsgID {
-				return true // deduplicate on relay too
+				dup = true
 			}
 			filtered = append(filtered, e)
+		} else {
+			n.relayBytes -= envelopeApproxSize(e)
 		}
 	}
+	if n.relayBytes < 0 {
+		n.relayBytes = 0
+	}
+	if dup {
+		n.relay[env.RecipientPub] = filtered
+		return true
+	}
 	if len(filtered) >= maxInboxPerPubKey {
+		n.relayBytes -= envelopeApproxSize(filtered[0])
+		if n.relayBytes < 0 {
+			n.relayBytes = 0
+		}
 		filtered = filtered[1:]
+	}
+	if n.relayBytes+envSz > maxRelayTotalBytes {
+		n.relay[env.RecipientPub] = filtered
+		return false
 	}
 	filtered = append(filtered, env)
 	n.relay[env.RecipientPub] = filtered
+	n.relayBytes += envSz
 	return true
 }
 
@@ -409,7 +447,12 @@ func (n *Node) popRelayBatch(pub [crypto.PubKeySize]byte, now int64, maxBytes in
 	for _, e := range q {
 		if e.ExpiresAt > now {
 			valid = append(valid, e)
+		} else {
+			n.relayBytes -= envelopeApproxSize(e)
 		}
+	}
+	if n.relayBytes < 0 {
+		n.relayBytes = 0
 	}
 	if len(valid) == 0 {
 		delete(n.relay, pub)
@@ -421,6 +464,12 @@ func (n *Node) popRelayBatch(pub [crypto.PubKeySize]byte, now int64, maxBytes in
 	for i, e := range valid {
 		eb, err := json.Marshal(e)
 		if err != nil {
+			n.relayBytes -= envelopeApproxSize(e)
+			continue
+		}
+		// Drop any single poison-pill envelope that cannot fit inside a single batch frame.
+		if 2+len(eb) > maxBytes {
+			n.relayBytes -= envelopeApproxSize(e)
 			continue
 		}
 		extra := len(eb)
@@ -432,7 +481,11 @@ func (n *Node) popRelayBatch(pub [crypto.PubKeySize]byte, now int64, maxBytes in
 			break
 		}
 		batch = append(batch, e)
+		n.relayBytes -= envelopeApproxSize(e)
 		size += extra
+	}
+	if n.relayBytes < 0 {
+		n.relayBytes = 0
 	}
 	if len(rest) == 0 {
 		delete(n.relay, pub)
@@ -448,8 +501,15 @@ func (n *Node) restoreRelay(pub [crypto.PubKeySize]byte, envs []Envelope) {
 	defer n.mu.Unlock()
 	cur := n.relay[pub]
 	merged := append(append([]Envelope(nil), envs...), cur...)
-	if len(merged) > maxInboxPerPubKey {
-		merged = merged[len(merged)-maxInboxPerPubKey:]
+	for _, e := range envs {
+		n.relayBytes += envelopeApproxSize(e)
+	}
+	for len(merged) > maxInboxPerPubKey {
+		n.relayBytes -= envelopeApproxSize(merged[0])
+		merged = merged[1:]
+	}
+	if n.relayBytes < 0 {
+		n.relayBytes = 0
 	}
 	n.relay[pub] = merged
 }

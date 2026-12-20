@@ -189,6 +189,7 @@ func (c *nodeController) Start(cfg nodeTUIConfig) error {
 			_ = st.Close()
 			return err
 		}
+		n.SetOnBlock(apiSrv.PublishBlock)
 		boundRPC = apiSrv.Addr()
 	}
 

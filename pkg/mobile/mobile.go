@@ -1353,6 +1353,7 @@ func StartNodeAndRelay(
 			_ = st.Close()
 			return "", err
 		}
+		p2pNode.SetOnBlock(apiSrv.PublishBlock)
 		boundRPC = apiSrv.Addr()
 	}
 

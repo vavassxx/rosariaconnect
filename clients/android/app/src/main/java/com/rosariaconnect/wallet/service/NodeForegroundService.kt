@@ -55,6 +55,8 @@ class NodeForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            promoteToForeground("Stopping RosariaConnect service...")
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -86,6 +88,8 @@ class NodeForegroundService : Service() {
                 val db = intent.getStringExtra(EXTRA_DB)
                 val threads = intent.getLongExtra(EXTRA_MINER_THREADS, 1L).coerceIn(1L, 8L)
                 if (backup == null || pass == null || db == null) {
+                    promoteToForeground("Missing miner parameters...")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -97,6 +101,7 @@ class NodeForegroundService : Service() {
                         updateNotification("Background CPU Miner active ($threads thread(s), Keep-Awake)")
                     } catch (t: Throwable) {
                         updateNotification("Miner error: ${t.message}")
+                        stopIfNothingRunning()
                     }
                 }
                 return START_NOT_STICKY
@@ -107,6 +112,8 @@ class NodeForegroundService : Service() {
         val pass = intent.getStringExtra(EXTRA_PASS)
         val db = intent.getStringExtra(EXTRA_DB)
         if (backup == null || pass == null || db == null) {
+            promoteToForeground("Missing node parameters...")
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -149,9 +156,24 @@ class NodeForegroundService : Service() {
                 updateNotification("Node + Relay + Core API active (Keep-Awake)")
             } catch (t: Throwable) {
                 updateNotification("Node error: ${t.message}")
+                stopIfNothingRunning()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun stopIfNothingRunning() {
+        val nodeRunning = runCatching {
+            org.json.JSONObject(Mobile.nodeAndRelayStatusJSON()).optBoolean("running", false)
+        }.getOrDefault(false)
+        val minerRunning = runCatching {
+            org.json.JSONObject(Mobile.minerStatusJSON()).optBoolean("running", false)
+        }.getOrDefault(false)
+        if (!nodeRunning && !minerRunning) {
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
