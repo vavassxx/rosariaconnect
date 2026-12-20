@@ -63,7 +63,7 @@ class ContactsFragment : Fragment() {
         repo.runAsync(
             work = { repo.listContacts() },
             onSuccess = { render(it) },
-            onError = { Toast.makeText(context, "Contacts error: ${it.message}", Toast.LENGTH_LONG).show() }
+            onError = { err -> context?.let { Toast.makeText(it, "Contacts error: ${err.message}", Toast.LENGTH_LONG).show() } }
         )
     }
 

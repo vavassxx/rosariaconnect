@@ -203,9 +203,11 @@ class ChatThreadFragment : Fragment() {
             },
             onSuccess = { msgs ->
                 renderMessages(msgs)
-                if (!quiet) Toast.makeText(context, "Synced", Toast.LENGTH_SHORT).show()
+                if (!quiet) context?.let { Toast.makeText(it, "Synced", Toast.LENGTH_SHORT).show() }
             },
-            onError = { if (!quiet) Toast.makeText(context, "Sync failed: ${it.message}", Toast.LENGTH_SHORT).show() }
+            onError = { err ->
+                if (!quiet) context?.let { Toast.makeText(it, "Sync failed: ${err.message}", Toast.LENGTH_SHORT).show() }
+            }
         )
     }
 
@@ -216,7 +218,7 @@ class ChatThreadFragment : Fragment() {
                 repo.listMessages(chatId)
             },
             onSuccess = { renderMessages(it) },
-            onError = { Toast.makeText(context, "Load failed: ${it.message}", Toast.LENGTH_LONG).show() }
+            onError = { err -> context?.let { Toast.makeText(it, "Load failed: ${err.message}", Toast.LENGTH_LONG).show() } }
         )
     }
 
@@ -230,7 +232,7 @@ class ChatThreadFragment : Fragment() {
                 repo.listMessages(chatId)
             },
             onSuccess = { renderMessages(it) },
-            onError = { Toast.makeText(context, "Send failed: ${it.message}", Toast.LENGTH_LONG).show() }
+            onError = { err -> context?.let { Toast.makeText(it, "Send failed: ${err.message}", Toast.LENGTH_LONG).show() } }
         )
     }
 
