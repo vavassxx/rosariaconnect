@@ -219,3 +219,66 @@ func TestWalletSyncTxStatusesReorgAndSniffing(t *testing.T) {
 		t.Fatalf("expected 1 sniffed service TestSvc, got %+v", got)
 	}
 }
+
+func TestAutoFeeMatchesMempoolMinAcrossMultiUTXOAndBurn(t *testing.T) {
+	seed, _ := NewSeed()
+	w, err := New(seed, types.NetworkRegtest)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	alicePub := w.PrimaryAddress()
+	_, bobPub, _ := crypto.GenerateKey()
+
+	// Create 6 blocks so Alice has 6 distinct coinbase UTXOs (forces multi-input tx > 500 weight).
+	cb0 := makeWalletCB(types.NetworkRegtest, 0, alicePub, ledger.RegtestBlockReward)
+	genesis := makeWalletBlk(types.NetworkRegtest, 0, types.Hash{}, []types.Tx{cb0})
+	st, err := storage.Open(filepath.Join(t.TempDir(), "chain.db"), types.NetworkRegtest, genesis, ledger.RegtestBlockReward)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer st.Close()
+
+	prev := genesis.Header.Hash()
+	for h := uint64(1); h <= 5; h++ {
+		cb := makeWalletCB(types.NetworkRegtest, h, alicePub, ledger.RegtestBlockReward)
+		blk := makeWalletBlk(types.NetworkRegtest, h, prev, []types.Tx{cb})
+		if err := st.ApplyBlock(&blk, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("ApplyBlock %d: %v", h, err)
+		}
+		prev = blk.Header.Hash()
+	}
+
+	pool := mempool.New(mempool.DefaultConfig())
+	if err := w.Sync(st, pool); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if sum := w.Summary(); sum.UTXOCount != 6 {
+		t.Fatalf("expected 6 UTXOs, got %d", sum.UTXOCount)
+	}
+
+	// Send 210 RSRIA: requires 5 UTXOs -> weight well over 1000.
+	tx, quote, err := w.CreateTransferAuto(bobPub, 210*types.Coin, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTransferAuto: %v", err)
+	}
+	if quote.Inputs != 5 || quote.Fee < quote.MinFee || quote.Fee != MinFeeForTx(&tx, 0) {
+		t.Fatalf("unexpected multi-input quote: %+v, minForTx=%d", quote, MinFeeForTx(&tx, 0))
+	}
+	if err := pool.Add(&tx, st); err != nil {
+		t.Fatalf("mempool rejected auto-fee multi-input transfer: %v (quote=%+v)", err, quote)
+	}
+
+	// Test BURN with long memo using auto fee.
+	burnPool := mempool.New(mempool.DefaultConfig())
+	longMemo := string(make([]byte, 200))
+	burnTx, burnQuote, err := w.CreateBurnAuto(10*types.Coin, longMemo, 1500, 1000)
+	if err != nil {
+		t.Fatalf("CreateBurnAuto: %v", err)
+	}
+	if burnQuote.Fee < burnQuote.MinFee || burnQuote.FeePerWeight != 1500 {
+		t.Fatalf("unexpected burn quote: %+v", burnQuote)
+	}
+	if err := burnPool.Add(&burnTx, st); err != nil {
+		t.Fatalf("mempool rejected auto-fee burn: %v (quote=%+v)", err, burnQuote)
+	}
+}

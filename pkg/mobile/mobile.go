@@ -32,6 +32,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/uri"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
 	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 )
 
@@ -97,6 +98,7 @@ func SyncSummaryJSON(backupJSON []byte, passphrase, chainDBPath string) (string,
 }
 
 // CreateTransferHex syncs with chainDBPath and builds a signed canonical TRANSFER transaction hex.
+// When fee == 0, the exact weight-based network minimum fee is calculated automatically.
 func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, fee int64, chainDBPath string) (string, error) {
 	if amount <= 0 || fee < 0 {
 		return "", errors.New("mobile: invalid amount or fee")
@@ -117,7 +119,12 @@ func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, f
 	if err := w.Sync(st, nil); err != nil {
 		return "", err
 	}
-	tx, err := w.CreateTransfer(toPub, uint64(amount), uint64(fee))
+	var tx types.Tx
+	if fee == 0 {
+		tx, _, err = w.CreateTransferAuto(toPub, uint64(amount), 0, 0)
+	} else {
+		tx, err = w.CreateTransfer(toPub, uint64(amount), uint64(fee))
+	}
 	if err != nil {
 		return "", err
 	}
@@ -125,6 +132,7 @@ func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, f
 }
 
 // CreateBurnHex syncs with chainDBPath and builds a signed canonical BURN transaction hex.
+// When fee == 0, the exact weight-based network minimum fee is calculated automatically.
 func CreateBurnHex(backupJSON []byte, passphrase string, amount, fee int64, memo, chainDBPath string) (string, error) {
 	if amount <= 0 || fee < 0 {
 		return "", errors.New("mobile: invalid amount or fee")
@@ -141,7 +149,12 @@ func CreateBurnHex(backupJSON []byte, passphrase string, amount, fee int64, memo
 	if err := w.Sync(st, nil); err != nil {
 		return "", err
 	}
-	tx, err := w.CreateBurn(uint64(amount), uint64(fee), memo)
+	var tx types.Tx
+	if fee == 0 {
+		tx, _, err = w.CreateBurnAuto(uint64(amount), memo, 0, 0)
+	} else {
+		tx, err = w.CreateBurn(uint64(amount), uint64(fee), memo)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -322,13 +335,17 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 				return
 			}
 
-			// Prefer the embedded node's store + P2P broadcaster if running.
+			// Prefer the embedded node's store + mempool + P2P broadcaster if running.
 			nodeMu.Lock()
 			var st *storage.Store
+			var pool *mempool.Pool
 			var broadcaster *p2p.Node
+			var apiSrv *api.Server
 			if activeNode != nil && activeNode.store != nil {
 				st = activeNode.store
+				pool = activeNode.pool
 				broadcaster = activeNode.p2p
+				apiSrv = activeNode.apiSrv
 			}
 			nodeMu.Unlock()
 
@@ -374,6 +391,16 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 				ts = prevTS
 			}
 			subsidy := economics.BlockSubsidy(netID, nextH)
+			var selected []types.Tx
+			var totalFees uint64
+			if pool != nil {
+				for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
+					if f, _, err := st.ValidateTx(&cand); err == nil {
+						selected = append(selected, cand)
+						totalFees += f
+					}
+				}
+			}
 			var hbuf [8]byte
 			binary.LittleEndian.PutUint64(hbuf[:], nextH)
 			cb := types.Tx{
@@ -381,10 +408,13 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 				NetworkID: netID,
 				Type:      types.TxTypeCoinbase,
 				Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-				Outputs:   []types.TxOutput{{Value: subsidy, RecipientPubKey: minerPub[:]}},
+				Outputs:   []types.TxOutput{{Value: subsidy + totalFees, RecipientPubKey: minerPub[:]}},
 			}
-			txs := []types.Tx{cb}
-			txids := []types.Hash{cb.TxID()}
+			txs := append([]types.Tx{cb}, selected...)
+			txids := make([]types.Hash, len(txs))
+			for i := range txs {
+				txids[i] = txs[i].TxID()
+			}
 			blk := types.Block{
 				Header: types.BlockHeader{
 					Version:      types.CurrentSchemaVersion,
@@ -418,6 +448,12 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 				h.lastError = err.Error()
 				minerMu.Unlock()
 				continue
+			}
+			if pool != nil {
+				pool.RemoveConfirmed(selected)
+			}
+			if apiSrv != nil {
+				apiSrv.PublishBlock(&blk)
 			}
 			if broadcaster != nil {
 				broadcaster.BroadcastBlock(&blk)
@@ -548,6 +584,7 @@ func SyncRemoteSummaryJSON(backupJSON []byte, passphrase, rpcURL, rpcToken strin
 
 // CreateRemoteTransferHex builds and signs a TRANSFER transaction using UTXOs fetched
 // from a remote Core API node (no local full node or chain DB required).
+// When fee == 0, the exact weight-based network fee is calculated automatically from the node rate.
 func CreateRemoteTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, fee int64, rpcURL, rpcToken string) (string, error) {
 	if amount <= 0 || fee < 0 {
 		return "", errors.New("mobile: invalid amount or fee")
@@ -563,39 +600,144 @@ func CreateRemoteTransferHex(backupJSON []byte, passphrase, toPubHex string, amo
 	if err != nil {
 		return "", err
 	}
-	tx, err := w.CreateTransfer(toPub, uint64(amount), uint64(fee))
+	var tx types.Tx
+	if fee == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
+		cancel()
+		tx, _, err = w.CreateTransferAuto(toPub, uint64(amount), rate, minRate)
+	} else {
+		tx, err = w.CreateTransfer(toPub, uint64(amount), uint64(fee))
+	}
 	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(tx.MarshalCanonical()), nil
 }
 
+// CreateRemoteBurnHex builds and signs a BURN transaction using UTXOs fetched from a remote Core API node.
+// When fee == 0, the exact weight-based network fee is calculated automatically from the node rate.
+func CreateRemoteBurnHex(backupJSON []byte, passphrase string, amount, fee int64, memo, rpcURL, rpcToken string) (string, error) {
+	if amount <= 0 || fee < 0 {
+		return "", errors.New("mobile: invalid amount or fee")
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil {
+		return "", err
+	}
+	var tx types.Tx
+	if fee == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
+		cancel()
+		tx, _, err = w.CreateBurnAuto(uint64(amount), memo, rate, minRate)
+	} else {
+		tx, err = w.CreateBurn(uint64(amount), uint64(fee), memo)
+	}
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tx.MarshalCanonical()), nil
+}
+
+// EstimateTransferFeeJSON computes the exact FeeQuote JSON (min_fee, fee, weight, inputs)
+// for a TRANSFER transaction using either the remote Core API or local chain DB.
+func EstimateTransferFeeJSON(backupJSON []byte, passphrase, toPubHex string, amount int64, rpcURL, rpcToken, chainDBPath string) (string, error) {
+	if amount <= 0 {
+		return "", errors.New("mobile: invalid amount")
+	}
+	toPub, err := crypto.ParsePubKeyHex(toPubHex)
+	if err != nil {
+		return "", err
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	rate, minRate := uint64(0), uint64(0)
+	if strings.TrimSpace(rpcURL) != "" {
+		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil && chainDBPath != "" {
+			if st, openErr := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID); openErr == nil {
+				_ = w.Sync(st, nil)
+				_ = st.Close()
+			}
+		} else if err != nil {
+			return "", err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate = wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
+		cancel()
+	} else if chainDBPath != "" {
+		st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
+		if err != nil {
+			return "", err
+		}
+		defer st.Close()
+		if err := w.Sync(st, nil); err != nil {
+			return "", err
+		}
+	}
+	quote, err := w.EstimateTransferFee(toPub, uint64(amount), rate, minRate)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(quote)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// EstimateBurnFeeJSON computes the exact FeeQuote JSON for a BURN transaction.
+func EstimateBurnFeeJSON(backupJSON []byte, passphrase string, amount int64, memo, rpcURL, rpcToken, chainDBPath string) (string, error) {
+	if amount <= 0 {
+		return "", errors.New("mobile: invalid amount")
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	rate, minRate := uint64(0), uint64(0)
+	if strings.TrimSpace(rpcURL) != "" {
+		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil && chainDBPath != "" {
+			if st, openErr := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID); openErr == nil {
+				_ = w.Sync(st, nil)
+				_ = st.Close()
+			}
+		} else if err != nil {
+			return "", err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate = wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
+		cancel()
+	} else if chainDBPath != "" {
+		st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
+		if err != nil {
+			return "", err
+		}
+		defer st.Close()
+		if err := w.Sync(st, nil); err != nil {
+			return "", err
+		}
+	}
+	quote, err := w.EstimateBurnFee(uint64(amount), memo, rate, minRate)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(quote)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func hydrateWalletFromRemote(w *wallet.Wallet, rpcURL, rpcToken string) error {
-	pub := w.PrimaryAddress()
-	pubHex := hex.EncodeToString(pub[:])
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	remoteUTXOs, err := rosaria.NewClient(rpcURL, rpcToken).GetUTXO(ctx, pubHex)
-	if err != nil {
-		return err
-	}
-	utxos := make(map[types.OutPoint]ledger.UTXOEntry, len(remoteUTXOs))
-	for _, ru := range remoteUTXOs {
-		txidBytes, err := hex.DecodeString(ru.TxID)
-		if err != nil || len(txidBytes) != 32 {
-			continue
-		}
-		var txid types.Hash
-		copy(txid[:], txidBytes)
-		utxos[types.OutPoint{TxID: txid, Vout: ru.Vout}] = ledger.UTXOEntry{
-			Value:      ru.Value,
-			PubKey:     pub,
-			Height:     ru.Height,
-			IsCoinbase: ru.IsCoinbase,
-		}
-	}
-	w.LoadExternalUTXOs(utxos)
-	return nil
+	return w.SyncFromRPC(ctx, rpcURL, rpcToken)
 }
 
 // MessengerPubKey returns the 33-byte compressed public key used by the off-chain E2EE messenger.
@@ -749,6 +891,7 @@ func PostCallbackJSON(callbackURL, payloadJSON string) error {
 type nodeRelayHandle struct {
 	cancel   context.CancelFunc
 	store    *storage.Store
+	pool     *mempool.Pool
 	p2p      *p2p.Node
 	relay    *messenger.Node
 	apiSrv   *api.Server
@@ -908,6 +1051,7 @@ func StartNodeAndRelay(
 	activeNode = &nodeRelayHandle{
 		cancel:   cancel,
 		store:    st,
+		pool:     pool,
 		p2p:      p2pNode,
 		relay:    relayNode,
 		apiSrv:   apiSrv,

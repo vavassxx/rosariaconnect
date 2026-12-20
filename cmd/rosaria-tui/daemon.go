@@ -15,12 +15,15 @@ import (
 	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/discovery"
 	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/uri"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
 	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 )
 
@@ -58,12 +61,14 @@ type StatusView struct {
 	Address       string `json:"address"`
 	MessengerPub  string `json:"messenger_pub"`
 	Balance       uint64 `json:"balance"`
+	UTXOCount     int    `json:"utxo_count"`
 	TipHeight     uint64 `json:"tip_height"`
 	AutoMine      bool   `json:"auto_mine"`
 	ProMode       bool   `json:"pro_mode"`
 	RPCURL        string `json:"rpc_url"`
 	RPCToken      string `json:"rpc_token"`
 	Relay         string `json:"relay"`
+	DataDir       string `json:"data_dir"`
 	UnreadAlerts  int    `json:"unread_alerts"`
 	DaemonPID     int    `json:"daemon_pid"`
 	UptimeSeconds int64  `json:"uptime_seconds"`
@@ -372,6 +377,62 @@ func (d *Daemon) dispatch(method string, raw json.RawMessage) (any, error) {
 	case "sync":
 		return d.syncLocal()
 
+	case "estimate_fee":
+		var p struct {
+			Kind   string `json:"kind"` // "transfer" (default) or "burn"
+			To     string `json:"to"`
+			Amount uint64 `json:"amount"`
+			Memo   string `json:"memo"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.estimateFee(p.Kind, p.To, p.Amount, p.Memo)
+
+	case "discover_nodes":
+		var p struct {
+			TimeoutMs int `json:"timeout_ms"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if p.TimeoutMs <= 0 || p.TimeoutMs > 10000 {
+			p.TimeoutMs = 2500
+		}
+		d.mu.Lock()
+		netID := d.cfg.NetworkID
+		if d.w != nil {
+			netID = d.w.Summary().NetworkID
+		}
+		d.mu.Unlock()
+		ctx, cancel := context.WithTimeout(d.ctx, time.Duration(p.TimeoutMs)*time.Millisecond)
+		defer cancel()
+		return discovery.DiscoverAll(ctx, netID, discovery.LANProvider{}), nil
+
+	case "sign_challenge":
+		var p struct {
+			Challenge string `json:"challenge"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		w, _, _, err := d.requireWallet()
+		if err != nil {
+			return nil, err
+		}
+		pubHex, sigHex, err := w.SignAuthChallenge(p.Challenge)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"challenge": p.Challenge, "pubkey": pubHex, "signature": sigHex}, nil
+
+	case "parse_uri":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return uri.Parse(p.URI)
+
 	case "send_transfer":
 		var p struct {
 			To        string `json:"to"`
@@ -520,6 +581,7 @@ func (d *Daemon) status() StatusView {
 		RPCURL:        d.cfg.RPCURL,
 		RPCToken:      d.cfg.RPCToken,
 		Relay:         d.cfg.Relay,
+		DataDir:       d.dataDir,
 		UnreadAlerts:  unread,
 		DaemonPID:     os.Getpid(),
 		UptimeSeconds: int64(time.Since(d.startedAt).Seconds()),
@@ -531,6 +593,7 @@ func (d *Daemon) status() StatusView {
 		v.NetworkID = sum.NetworkID
 		v.Address = hex.EncodeToString(pub[:])
 		v.Balance = sum.Balance
+		v.UTXOCount = sum.UTXOCount
 		if sum.TipHeight > v.TipHeight {
 			v.TipHeight = sum.TipHeight
 		}
@@ -550,21 +613,41 @@ func (d *Daemon) requireWallet() (*wallet.Wallet, string, uint32, error) {
 	return d.w, d.pass, d.w.Summary().NetworkID, nil
 }
 
+func (d *Daemon) syncWalletState(w *wallet.Wallet, netID uint32) (uint64, error) {
+	d.mu.Lock()
+	rpcURL, rpcTok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+
+	if rpcURL != "" {
+		ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+		err := w.SyncFromRPC(ctx, rpcURL, rpcTok)
+		cancel()
+		if err == nil {
+			return w.Summary().TipHeight, nil
+		}
+	}
+	st, err := storage.OpenNetwork(d.dbPath(netID), netID)
+	if err != nil {
+		return 0, err
+	}
+	defer st.Close()
+	if err := w.Sync(st, nil); err != nil {
+		return 0, err
+	}
+	tipH, _ := st.Tip()
+	return tipH, nil
+}
+
 func (d *Daemon) syncLocal() (StatusView, error) {
 	w, _, netID, err := d.requireWallet()
 	if err != nil {
 		return StatusView{}, err
 	}
 	prevBal := w.Summary().Balance
-	st, err := storage.OpenNetwork(d.dbPath(netID), netID)
+	tipH, err := d.syncWalletState(w, netID)
 	if err != nil {
 		return StatusView{}, err
 	}
-	defer st.Close()
-	if err := w.Sync(st, nil); err != nil {
-		return StatusView{}, err
-	}
-	tipH, _ := st.Tip()
 	d.mu.Lock()
 	d.tipHeight = tipH
 	d.lastErr = ""
@@ -576,6 +659,31 @@ func (d *Daemon) syncLocal() (StatusView, error) {
 	return d.status(), nil
 }
 
+func (d *Daemon) estimateFee(kind, toHex string, amount uint64, memo string) (wallet.FeeQuote, error) {
+	w, _, netID, err := d.requireWallet()
+	if err != nil {
+		return wallet.FeeQuote{}, err
+	}
+	if _, err := d.syncWalletState(w, netID); err != nil {
+		return wallet.FeeQuote{}, err
+	}
+	d.mu.Lock()
+	rpcURL, rpcTok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	rate, minRate := wallet.FetchFeeRate(ctx, rpcURL, rpcTok)
+	cancel()
+
+	if kind == "burn" {
+		return w.EstimateBurnFee(amount, memo, rate, minRate)
+	}
+	toPub, err := crypto.ParsePubKeyHex(toHex)
+	if err != nil {
+		return wallet.FeeQuote{}, err
+	}
+	return w.EstimateTransferFee(toPub, amount, rate, minRate)
+}
+
 func (d *Daemon) sendTransfer(toHex string, amount, fee uint64, broadcast bool) (map[string]string, error) {
 	w, _, netID, err := d.requireWallet()
 	if err != nil {
@@ -585,32 +693,41 @@ func (d *Daemon) sendTransfer(toHex string, amount, fee uint64, broadcast bool) 
 	if err != nil {
 		return nil, err
 	}
-	st, err := storage.OpenNetwork(d.dbPath(netID), netID)
-	if err != nil {
+	if _, err := d.syncWalletState(w, netID); err != nil {
 		return nil, err
 	}
-	defer st.Close()
-	if err := w.Sync(st, nil); err != nil {
-		return nil, err
+	d.mu.Lock()
+	url, tok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+
+	var tx types.Tx
+	usedFee := fee
+	if fee == 0 {
+		ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, url, tok)
+		cancel()
+		var quote wallet.FeeQuote
+		tx, quote, err = w.CreateTransferAuto(toPub, amount, rate, minRate)
+		usedFee = quote.Fee
+	} else {
+		tx, err = w.CreateTransfer(toPub, amount, fee)
 	}
-	tx, err := w.CreateTransfer(toPub, amount, fee)
 	if err != nil {
 		return nil, err
 	}
 	txHex := hex.EncodeToString(tx.MarshalCanonical())
-	res := map[string]string{"tx_hex": txHex}
-	if broadcast {
-		d.mu.Lock()
-		url, tok := d.cfg.RPCURL, d.cfg.RPCToken
-		d.mu.Unlock()
-		if url != "" {
-			txid, err := rosaria.NewClient(url, tok).SubmitTransaction(context.Background(), txHex)
-			if err != nil {
-				return nil, err
-			}
-			res["txid"] = txid
-			d.pushAlert("Transfer Broadcast", "TXID: "+txid)
+	res := map[string]string{
+		"tx_hex": txHex,
+		"fee":    fmt.Sprintf("%d", usedFee),
+		"weight": fmt.Sprintf("%d", weight.TxWeight(&tx)),
+	}
+	if broadcast && url != "" {
+		txid, err := rosaria.NewClient(url, tok).SubmitTransaction(context.Background(), txHex)
+		if err != nil {
+			return nil, err
 		}
+		res["txid"] = txid
+		d.pushAlert("Transfer Broadcast", "TXID: "+txid)
 	}
 	return res, nil
 }
@@ -620,32 +737,41 @@ func (d *Daemon) burn(amount, fee uint64, memo string, broadcast bool) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	st, err := storage.OpenNetwork(d.dbPath(netID), netID)
-	if err != nil {
+	if _, err := d.syncWalletState(w, netID); err != nil {
 		return nil, err
 	}
-	defer st.Close()
-	if err := w.Sync(st, nil); err != nil {
-		return nil, err
+	d.mu.Lock()
+	url, tok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+
+	var tx types.Tx
+	usedFee := fee
+	if fee == 0 {
+		ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, url, tok)
+		cancel()
+		var quote wallet.FeeQuote
+		tx, quote, err = w.CreateBurnAuto(amount, memo, rate, minRate)
+		usedFee = quote.Fee
+	} else {
+		tx, err = w.CreateBurn(amount, fee, memo)
 	}
-	tx, err := w.CreateBurn(amount, fee, memo)
 	if err != nil {
 		return nil, err
 	}
 	txHex := hex.EncodeToString(tx.MarshalCanonical())
-	res := map[string]string{"tx_hex": txHex}
-	if broadcast {
-		d.mu.Lock()
-		url, tok := d.cfg.RPCURL, d.cfg.RPCToken
-		d.mu.Unlock()
-		if url != "" {
-			txid, err := rosaria.NewClient(url, tok).SubmitTransaction(context.Background(), txHex)
-			if err != nil {
-				return nil, err
-			}
-			res["txid"] = txid
-			d.pushAlert("Burn Broadcast", "TXID: "+txid)
+	res := map[string]string{
+		"tx_hex": txHex,
+		"fee":    fmt.Sprintf("%d", usedFee),
+		"weight": fmt.Sprintf("%d", weight.TxWeight(&tx)),
+	}
+	if broadcast && url != "" {
+		txid, err := rosaria.NewClient(url, tok).SubmitTransaction(context.Background(), txHex)
+		if err != nil {
+			return nil, err
 		}
+		res["txid"] = txid
+		d.pushAlert("Burn Broadcast", "TXID: "+txid)
 	}
 	return res, nil
 }

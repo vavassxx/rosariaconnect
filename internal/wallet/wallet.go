@@ -4,6 +4,8 @@
 package wallet
 
 import (
+	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -16,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"sort"
 	"sync"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -23,6 +26,8 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
+	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -81,8 +86,20 @@ type Summary struct {
 	Ticker      string `json:"ticker"`
 	NetworkID   uint32 `json:"network_id"`
 	Balance     uint64 `json:"balance"`
+	UTXOCount   int    `json:"utxo_count"`
 	TipHeight   uint64 `json:"tip_height"`
 	Sniffing    bool   `json:"sniffing"`
+}
+
+// FeeQuote describes the exact computed weight and network fee for a candidate transaction.
+type FeeQuote struct {
+	Inputs          int    `json:"inputs"`
+	Outputs         int    `json:"outputs"`
+	Weight          uint64 `json:"weight"`
+	MinFee          uint64 `json:"min_fee"`
+	Fee             uint64 `json:"fee"`
+	MinFeePerWeight uint64 `json:"min_fee_per_weight"`
+	FeePerWeight    uint64 `json:"fee_per_weight"`
 }
 
 // Wallet manages derived keys, UTXOs, transaction statuses, and optional local sniffing.
@@ -463,10 +480,12 @@ func (w *Wallet) Summary() Summary {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var bal uint64
+	utxoCount := 0
 	for _, u := range w.utxos {
 		if u.AssetID != (types.Hash{}) {
 			continue
 		}
+		utxoCount++
 		sum, carry := bits.Add64(bal, u.Value, 0)
 		if carry == 0 {
 			bal = sum
@@ -484,9 +503,80 @@ func (w *Wallet) Summary() Summary {
 		Ticker:      "RSRIA",
 		NetworkID:   w.networkID,
 		Balance:     bal,
+		UTXOCount:   utxoCount,
 		TipHeight:   w.scannedHeight,
 		Sniffing:    w.sniffingEnabled,
 	}
+}
+
+// SyncFromRPC fetches live UTXOs and tip height from a remote Core API node.
+func (w *Wallet) SyncFromRPC(ctx context.Context, rpcURL, rpcToken string) error {
+	pub := w.PrimaryAddress()
+	pubHex := hex.EncodeToString(pub[:])
+	client := rosaria.NewClient(rpcURL, rpcToken)
+	remoteUTXOs, err := client.GetUTXO(ctx, pubHex)
+	if err != nil {
+		return err
+	}
+	utxos := make(map[types.OutPoint]ledger.UTXOEntry, len(remoteUTXOs))
+	for _, ru := range remoteUTXOs {
+		txidBytes, err := hex.DecodeString(ru.TxID)
+		if err != nil || len(txidBytes) != 32 {
+			continue
+		}
+		var txid types.Hash
+		copy(txid[:], txidBytes)
+		utxos[types.OutPoint{TxID: txid, Vout: ru.Vout}] = ledger.UTXOEntry{
+			Value:      ru.Value,
+			PubKey:     pub,
+			Height:     ru.Height,
+			IsCoinbase: ru.IsCoinbase,
+		}
+	}
+	w.LoadExternalUTXOs(utxos)
+	if info, err := client.GetNetworkInfo(ctx); err == nil {
+		w.mu.Lock()
+		w.scannedHeight = info.TipHeight
+		w.mu.Unlock()
+	}
+	return nil
+}
+
+// FetchFeeRate queries the remote Core API node for its current and minimum fee-per-weight rates,
+// falling back to default mempool policy when offline or unreachable.
+func FetchFeeRate(ctx context.Context, rpcURL, rpcToken string) (feePerWeight, minFeePerWeight uint64) {
+	defMin := mempool.DefaultConfig().MinRelayFeePerWeight
+	if rpcURL == "" {
+		return defMin, defMin
+	}
+	info, err := rosaria.NewClient(rpcURL, rpcToken).EstimateFeeInfo(ctx, 1000)
+	if err != nil {
+		return defMin, defMin
+	}
+	minRate := info.MinFeePerWeight
+	if minRate == 0 {
+		minRate = defMin
+	}
+	rate := info.FeePerWeight
+	if rate == 0 && info.Fee > 0 {
+		rate = (info.Fee + 999) / 1000
+	}
+	if rate < minRate {
+		rate = minRate
+	}
+	return rate, minRate
+}
+
+// MinFeeForTx returns the minimum network relay fee for tx at minFeePerWeight.
+func MinFeeForTx(tx *types.Tx, minFeePerWeight uint64) uint64 {
+	if minFeePerWeight == 0 {
+		minFeePerWeight = mempool.DefaultConfig().MinRelayFeePerWeight
+	}
+	hi, prod := bits.Mul64(minFeePerWeight, weight.TxWeight(tx))
+	if hi > 0 {
+		return ^uint64(0)
+	}
+	return prod
 }
 
 // LoadExternalUTXOs replaces the wallet's in-memory UTXO set with UTXOs fetched from a
@@ -542,6 +632,184 @@ func (w *Wallet) CreateBurn(amount, fee uint64, memo string) (types.Tx, error) {
 	return w.createTxOutputs(types.TxTypeBurn, []types.TxOutput{{Value: amount, RecipientPubKey: nil}}, fee, []byte(memo))
 }
 
+// EstimateTransferFee computes the exact weight, minimum network fee, and recommended fee
+// for sending amount to toPub using the wallet's currently loaded UTXOs.
+func (w *Wallet) EstimateTransferFee(toPub [crypto.PubKeySize]byte, amount, feePerWeight, minFeePerWeight uint64) (FeeQuote, error) {
+	if err := crypto.ValidatePubKey(toPub[:]); err != nil {
+		return FeeQuote{}, err
+	}
+	if amount == 0 {
+		return FeeQuote{}, errors.New("wallet: amount must be > 0")
+	}
+	return w.estimateTxOutputsFee(types.TxTypeTransfer, []types.TxOutput{{Value: amount, RecipientPubKey: toPub[:]}}, nil, feePerWeight, minFeePerWeight)
+}
+
+// EstimateBurnFee computes the exact weight, minimum network fee, and recommended fee for a BURN tx.
+func (w *Wallet) EstimateBurnFee(amount uint64, memo string, feePerWeight, minFeePerWeight uint64) (FeeQuote, error) {
+	if len(memo) > 256 {
+		return FeeQuote{}, errors.New("wallet: burn memo exceeds 256 bytes")
+	}
+	if amount == 0 {
+		return FeeQuote{}, errors.New("wallet: amount must be > 0")
+	}
+	return w.estimateTxOutputsFee(types.TxTypeBurn, []types.TxOutput{{Value: amount, RecipientPubKey: nil}}, []byte(memo), feePerWeight, minFeePerWeight)
+}
+
+// CreateTransferAuto estimates the exact weight-based fee for the selected UTXOs and signs the TRANSFER tx.
+func (w *Wallet) CreateTransferAuto(toPub [crypto.PubKeySize]byte, amount, feePerWeight, minFeePerWeight uint64) (types.Tx, FeeQuote, error) {
+	quote, err := w.EstimateTransferFee(toPub, amount, feePerWeight, minFeePerWeight)
+	if err != nil {
+		return types.Tx{}, FeeQuote{}, err
+	}
+	tx, err := w.CreateTransfer(toPub, amount, quote.Fee)
+	if err != nil {
+		return types.Tx{}, FeeQuote{}, err
+	}
+	return tx, quote, nil
+}
+
+// CreateBurnAuto estimates the exact weight-based fee for the selected UTXOs and signs the BURN tx.
+func (w *Wallet) CreateBurnAuto(amount uint64, memo string, feePerWeight, minFeePerWeight uint64) (types.Tx, FeeQuote, error) {
+	quote, err := w.EstimateBurnFee(amount, memo, feePerWeight, minFeePerWeight)
+	if err != nil {
+		return types.Tx{}, FeeQuote{}, err
+	}
+	tx, err := w.CreateBurn(amount, quote.Fee, memo)
+	if err != nil {
+		return types.Tx{}, FeeQuote{}, err
+	}
+	return tx, quote, nil
+}
+
+type ownedUTXO struct {
+	op   types.OutPoint
+	u    ledger.UTXOEntry
+	priv *secp256k1.PrivateKey
+}
+
+func (w *Wallet) sortedNativeUTXOsLocked() []ownedUTXO {
+	out := make([]ownedUTXO, 0, len(w.utxos))
+	for op, u := range w.utxos {
+		if u.AssetID != (types.Hash{}) {
+			continue
+		}
+		priv, ok := w.keys[u.PubKey]
+		if !ok {
+			continue
+		}
+		out = append(out, ownedUTXO{op: op, u: u, priv: priv})
+	}
+	// Deterministic largest-first selection minimizes input count and tx weight.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].u.Value != out[j].u.Value {
+			return out[i].u.Value > out[j].u.Value
+		}
+		if c := bytes.Compare(out[i].op.TxID[:], out[j].op.TxID[:]); c != 0 {
+			return c < 0
+		}
+		return out[i].op.Vout < out[j].op.Vout
+	})
+	return out
+}
+
+func (w *Wallet) estimateTxOutputsFee(txType types.TxType, baseOutputs []types.TxOutput, payload []byte, feePerWeight, minFeePerWeight uint64) (FeeQuote, error) {
+	defMin := mempool.DefaultConfig().MinRelayFeePerWeight
+	if minFeePerWeight == 0 {
+		minFeePerWeight = defMin
+	}
+	if feePerWeight < minFeePerWeight {
+		feePerWeight = minFeePerWeight
+	}
+	var totalOut uint64
+	for _, out := range baseOutputs {
+		sum, carry := bits.Add64(totalOut, out.Value, 0)
+		if carry != 0 {
+			return FeeQuote{}, errors.New("wallet: output sum overflow")
+		}
+		totalOut = sum
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	candidates := w.sortedNativeUTXOsLocked()
+	if len(candidates) == 0 {
+		return FeeQuote{}, fmt.Errorf("%w: have 0, need > %d", ErrInsufficientFunds, totalOut)
+	}
+
+	var dummySig [crypto.SignatureSize]byte
+	changePub := w.pubOrder[0]
+	var estFee uint64
+	var lastQuote FeeQuote
+
+	for iter := 0; iter < 6; iter++ {
+		needed, carry := bits.Add64(totalOut, estFee, 0)
+		if carry != 0 {
+			return FeeQuote{}, errors.New("wallet: amount + fee overflow")
+		}
+		var inputs []types.TxInput
+		var collected uint64
+		for _, c := range candidates {
+			inputs = append(inputs, types.TxInput{
+				PrevOut:   c.op,
+				PubKey:    c.u.PubKey[:],
+				Signature: dummySig[:],
+			})
+			sum, ov := bits.Add64(collected, c.u.Value, 0)
+			if ov != 0 {
+				return FeeQuote{}, errors.New("wallet: balance overflow")
+			}
+			collected = sum
+			if collected >= needed {
+				break
+			}
+		}
+		if collected < needed {
+			return FeeQuote{}, fmt.Errorf("%w: have %d, need %d", ErrInsufficientFunds, collected, needed)
+		}
+
+		outputs := make([]types.TxOutput, len(baseOutputs))
+		copy(outputs, baseOutputs)
+		if change := collected - needed; change > 0 {
+			outputs = append(outputs, types.TxOutput{Value: change, RecipientPubKey: changePub[:]})
+		}
+		tx := types.Tx{
+			Version:   types.CurrentSchemaVersion,
+			NetworkID: w.networkID,
+			Type:      txType,
+			Inputs:    inputs,
+			Outputs:   outputs,
+			Payload:   payload,
+		}
+		txW := weight.TxWeight(&tx)
+		minHi, minFee := bits.Mul64(minFeePerWeight, txW)
+		feeHi, recFee := bits.Mul64(feePerWeight, txW)
+		if minHi > 0 || feeHi > 0 {
+			return FeeQuote{}, errors.New("wallet: fee calculation overflow")
+		}
+		if recFee < minFee {
+			recFee = minFee
+		}
+		lastQuote = FeeQuote{
+			Inputs:          len(inputs),
+			Outputs:         len(outputs),
+			Weight:          txW,
+			MinFee:          minFee,
+			Fee:             recFee,
+			MinFeePerWeight: minFeePerWeight,
+			FeePerWeight:    feePerWeight,
+		}
+		if estFee >= recFee {
+			// Keep estFee when shrinking would re-introduce a change output and raise tx weight.
+			if estFee > lastQuote.Fee {
+				lastQuote.Fee = estFee
+			}
+			return lastQuote, nil
+		}
+		estFee = recFee
+	}
+	return lastQuote, nil
+}
+
 func (w *Wallet) createTxOutputs(txType types.TxType, baseOutputs []types.TxOutput, fee uint64, payload []byte) (types.Tx, error) {
 	var totalOut uint64
 	for _, out := range baseOutputs {
@@ -562,21 +830,14 @@ func (w *Wallet) createTxOutputs(txType types.TxType, baseOutputs []types.TxOutp
 	var inputs []types.TxInput
 	var privs []*secp256k1.PrivateKey
 	var collected uint64
-	for op, u := range w.utxos {
-		if u.AssetID != (types.Hash{}) {
-			continue
-		}
-		priv, ok := w.keys[u.PubKey]
-		if !ok {
-			continue
-		}
+	for _, c := range w.sortedNativeUTXOsLocked() {
 		inputs = append(inputs, types.TxInput{
-			PrevOut: op,
-			PubKey:  u.PubKey[:],
+			PrevOut: c.op,
+			PubKey:  c.u.PubKey[:],
 		})
-		privs = append(privs, priv)
-		sum, c := bits.Add64(collected, u.Value, 0)
-		if c != 0 {
+		privs = append(privs, c.priv)
+		sum, ov := bits.Add64(collected, c.u.Value, 0)
+		if ov != 0 {
 			return types.Tx{}, errors.New("wallet: balance overflow")
 		}
 		collected = sum

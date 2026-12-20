@@ -271,9 +271,16 @@ class WalletRepository(private val ctx: Context) {
 
     fun burnCoins(amountBase: Long, feeBase: Long, memo: String, broadcast: Boolean): Pair<String, String?> {
         val pass = requirePass()
-        val txHex = Mobile.createBurnHex(
-            walletFile.readBytes(), pass, amountBase, feeBase, memo, chainDbFile().absolutePath
-        )
+        val backup = walletFile.readBytes()
+        val txHex = if (broadcast && rpcUrl.isNotBlank()) {
+            try {
+                Mobile.createRemoteBurnHex(backup, pass, amountBase, feeBase, memo, rpcUrl, rpcToken)
+            } catch (_: Throwable) {
+                Mobile.createBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().absolutePath)
+            }
+        } else {
+            Mobile.createBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().absolutePath)
+        }
         var txid: String? = null
         if (broadcast && rpcUrl.isNotBlank()) {
             txid = Mobile.remoteSubmitTx(rpcUrl, rpcToken, txHex)
@@ -282,6 +289,34 @@ class WalletRepository(private val ctx: Context) {
             addLog("Built BURN tx (${txHex.length / 2} bytes)")
         }
         return txHex to txid
+    }
+
+    fun estimateTransferFee(toPubHex: String, amountBase: Long): JSONObject {
+        val pass = requirePass()
+        val raw = Mobile.estimateTransferFeeJSON(
+            walletFile.readBytes(),
+            pass,
+            toPubHex.trim(),
+            amountBase,
+            rpcUrl,
+            rpcToken,
+            chainDbFile().absolutePath
+        )
+        return JSONObject(raw)
+    }
+
+    fun estimateBurnFee(amountBase: Long, memo: String): JSONObject {
+        val pass = requirePass()
+        val raw = Mobile.estimateBurnFeeJSON(
+            walletFile.readBytes(),
+            pass,
+            amountBase,
+            memo,
+            rpcUrl,
+            rpcToken,
+            chainDbFile().absolutePath
+        )
+        return JSONObject(raw)
     }
 
     fun mineBlock(): JSONObject {

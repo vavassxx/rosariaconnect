@@ -102,6 +102,13 @@
   - Критерий готовности: хаос-стенд подтверждает устойчивость devnet/testnet без расхождения состояния.
   - Итоги: добавлены пресеты и скрипт запуска локального 3-узлового devnet (`deploy/testnet/`), Prometheus-эндпоинт `/metrics` с телеметрией цепи, сети, памяти и CPU-времени PoW (`internal/api`, `internal/pow`), а также многоузловой хаос-стенд (`internal/p2p/chaos_test.go`: `TestChaosPartitionAndLongForkReorg`, `TestChaosSpamMempoolAndP2P`, `TestChaosNodeCrashAndRecovery`).
 
+### Этапы развития клиентов и UX (пост-S19)
+- [x] **S20 — Локальный dev-стенд, точный расчёт комиссий (Auto/Manual) и актуализация десктоп-решений**
+  - Цель: добавить удобный запуск локальной ноды + `demo_wall`, устранить ошибки `mempool: fee below minimum relay fee` за счёт точного итеративного расчёта веса с детерминированным coin selection и явного выбора `Auto`/`Manual` комиссии во всех клиентах, актуализировать `rosariad`, `rosaria-wallet` и `rosaria-tui`.
+  - Заметки: выполнен 2026-12-20; добавлены `FeeQuote`/`EstimateTransferFee`/`CreateTransferAuto`/`SyncFromRPC` в `internal/wallet`, ставки `min_fee_per_weight`/`fee_per_weight` в `internal/mempool`/`internal/api`/`sdk/go`, remote RPC + Auto/Manual комиссии в `pkg/mobile`, Android, iOS, `rosaria-wallet` и `rosaria-tui`, mempool-майнинг в `rosariad` (`tui.go`, `--mine-pub`) и `pkg/mobile`, скрипт `deploy/testnet/run-local-dev.sh`.
+- [ ] **S21 — Полноценный E2EE-мессенджер (отдельное приложение + SQLite-хранилище чатов/контактов + мост к кошельку/ноде)**
+- [ ] **S22 — Нативные десктопные GUI-приложения: GTK4/Libadwaita на C (Linux) и SwiftUI (macOS) поверх Go-демона**
+
 ### Операционные вехи владельца (вне кодовых этапов)
 - Полевой публичный прогон testnet с независимыми операторами и сбором реальных данных по hashrate и энергопотреблению.
 - Решение по пост-MVP функции `SERVICE_RATING` (отдельное исследование Sybil-устойчивости).

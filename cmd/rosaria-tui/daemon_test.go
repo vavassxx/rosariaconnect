@@ -67,6 +67,37 @@ func TestDaemonLifecycleMineAndNotifications(t *testing.T) {
 		t.Fatalf("expected 0 unread alerts, got %d", st.UnreadAlerts)
 	}
 
+	// Verify exact fee estimation and auto-fee transfer via daemon.
+	var quote struct {
+		Inputs int    `json:"inputs"`
+		Weight uint64 `json:"weight"`
+		MinFee uint64 `json:"min_fee"`
+		Fee    uint64 `json:"fee"`
+	}
+	if err := CallDaemon(sock, "estimate_fee", map[string]any{
+		"kind":   "transfer",
+		"to":     st.Address,
+		"amount": 1_000_000_000_000,
+	}, &quote); err != nil {
+		t.Fatalf("estimate_fee: %v", err)
+	}
+	if quote.Inputs != 1 || quote.MinFee == 0 || quote.Fee < quote.MinFee {
+		t.Fatalf("unexpected fee quote: %+v", quote)
+	}
+
+	var txRes map[string]string
+	if err := CallDaemon(sock, "send_transfer", map[string]any{
+		"to":        st.Address,
+		"amount":    1_000_000_000_000,
+		"fee":       0,
+		"broadcast": false,
+	}, &txRes); err != nil {
+		t.Fatalf("send_transfer auto fee: %v", err)
+	}
+	if txRes["tx_hex"] == "" || txRes["fee"] == "" || txRes["fee"] == "0" {
+		t.Fatalf("unexpected send_transfer result: %+v", txRes)
+	}
+
 	if err := CallDaemon(sock, "lock", nil, &st); err != nil {
 		t.Fatalf("lock: %v", err)
 	}

@@ -36,4 +36,13 @@ func TestWalletCLIInitRestoreAndAddress(t *testing.T) {
 	if res1["address"] != res2["address"] {
 		t.Fatalf("restored address mismatch: %v != %v", res1["address"], res2["address"])
 	}
+
+	outSig, err := exec.Command(bin, "sign", "--wallet", w1, "--pass", "secret123", "--challenge", "test-login-123").CombinedOutput()
+	if err != nil {
+		t.Fatalf("sign: %v\n%s", err, string(outSig))
+	}
+	var sigRes map[string]string
+	if err := json.Unmarshal(outSig, &sigRes); err != nil || sigRes["pubkey"] != res1["address"] || len(sigRes["signature"]) != 128 {
+		t.Fatalf("unexpected sign response: %s (err=%v)", string(outSig), err)
+	}
 }

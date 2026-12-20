@@ -211,10 +211,10 @@ object ActionConfirmSheet {
             "pay" -> {
                 val amtStr = link.optString("amount").ifBlank { "0" }
                 val asset = link.optString("asset_id")
-                val fee = link.optLong("fee", 500_000L).let { if (it <= 0L) 500_000L else it }
+                val feeHint = link.optLong("fee", 0L)
                 addRow("RECIPIENT", link.optString("to"))
                 addRow("AMOUNT", if (asset.isBlank()) "$amtStr RSRIA" else "$amtStr (RNA ${asset.take(12)}...)")
-                addRow("NETWORK FEE", Theme.formatRsria(fee))
+                addRow("NETWORK FEE", if (feeHint > 0L) "${Theme.formatRsria(feeHint)} (or exact min)" else "Auto (exact min by tx weight)")
                 addRow("MEMO", link.optString("memo"))
                 addRow("CALLBACK URL", callback)
             }
@@ -226,6 +226,19 @@ object ActionConfirmSheet {
         }
         root.addView(card)
 
+        var manualFeeEdit: com.google.android.material.textfield.TextInputEditText? = null
+        if (action == "pay") {
+            val initFee = link.optLong("fee", 0L)
+            val (fTil, fEd) = Theme.inputField(
+                activity,
+                "Custom Fee (base units, leave blank for Auto)",
+                initial = if (initFee > 0L) initFee.toString() else "",
+                numeric = true
+            )
+            manualFeeEdit = fEd
+            root.addView(fTil)
+        }
+
         val statusView = Theme.caption(activity, "", Theme.Danger, 12f).apply {
             setPadding(0, activity.dp(6), 0, activity.dp(8))
             visibility = View.GONE
@@ -235,7 +248,8 @@ object ActionConfirmSheet {
         lateinit var swiper: SwipeToConfirmView
         swiper = SwipeToConfirmView(activity, swipeLabel) {
             statusView.visibility = View.GONE
-            executeAction(activity, repo, link, onSuccess = { msg, navTab ->
+            val overrideFee = manualFeeEdit?.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+            executeAction(activity, repo, link, overrideFee, onSuccess = { msg, navTab ->
                 Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
                 dialog.dismiss()
                 onCompleted(navTab)
@@ -267,6 +281,7 @@ object ActionConfirmSheet {
         activity: FragmentActivity,
         repo: WalletRepository,
         link: JSONObject,
+        overrideFee: Long,
         onSuccess: (String, Int?) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -333,13 +348,13 @@ object ActionConfirmSheet {
             "pay" -> {
                 val to = link.optString("to")
                 val amtStr = link.optString("amount").ifBlank { "0" }
-                val feeHint = link.optLong("fee", 0L)
                 val memo = link.optString("memo")
                 repo.runAsync(
                     work = {
                         val units = parseRsriaToBaseUnits(amtStr)
                         if (units <= 0L) error("Payment amount must be > 0")
-                        val fee = if (feeHint > 0L) feeHint else repo.estimateFeeOrDefault(500L, 500_000L)
+                        // 0 delegates exact weight-based min fee calculation to Go wallet core.
+                        val fee = if (overrideFee > 0L) overrideFee else 0L
                         val doBroadcast = repo.rpcUrl.isNotBlank()
                         val (txHex, txid) = repo.sendTransfer(to, units, fee, broadcast = doBroadcast)
                         val broadcastNote = if (txid != null) "broadcasted to node" else "signed locally"

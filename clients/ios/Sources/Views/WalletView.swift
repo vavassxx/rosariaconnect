@@ -4,7 +4,9 @@ struct WalletView: View {
     @EnvironmentObject var repo: WalletRepository
     @State private var toAddr = ""
     @State private var amount = ""
-    @State private var feeText = "1000"
+    @State private var autoFee = true
+    @State private var feeText = ""
+    @State private var feeHint = "Auto calculates exact network min by tx weight & UTXOs."
     @State private var broadcast = true
     @State private var burnAmount = ""
     @State private var burnMemo = ""
@@ -73,17 +75,58 @@ struct WalletView: View {
                             .keyboardType(.decimalPad)
                             .textFieldStyle(.roundedBorder)
 
-                        if repo.proMode {
-                            TextField("Fee (base units)", text: $feeText)
+                        Toggle("Auto Fee (exact network min)", isOn: $autoFee)
+                            .foregroundColor(Theme.textPrimary)
+                            .tint(Theme.accent)
+
+                        if !autoFee {
+                            TextField("Manual Fee (base units)", text: $feeText)
                                 .keyboardType(.numberPad)
                                 .textFieldStyle(.roundedBorder)
+                        }
+
+                        Text(feeHint)
+                            .font(.caption2)
+                            .foregroundColor(Theme.textSecondary)
+
+                        Button("Calculate Min Fee") {
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                do {
+                                    let amt = try Theme.parseRsria(amount)
+                                    let q = try repo.estimateTransferFee(toPubHex: toAddr, amountBase: amt)
+                                    let minF = (q["min_fee"] as? NSNumber)?.int64Value ?? 0
+                                    let recF = (q["fee"] as? NSNumber)?.int64Value ?? minF
+                                    let w = (q["weight"] as? NSNumber)?.int64Value ?? 0
+                                    let ins = (q["inputs"] as? NSNumber)?.intValue ?? 0
+                                    DispatchQueue.main.async {
+                                        feeHint = "Min: \(minF) base (\(Theme.formatRsria(minF))) • \(ins) in, weight \(w)"
+                                        if !autoFee { feeText = String(recF) }
+                                    }
+                                } catch {
+                                    DispatchQueue.main.async { resultText = error.localizedDescription }
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.accent)
+                        .frame(maxWidth: .infinity)
+
+                        if repo.proMode {
                             Toggle("Broadcast to Core API node", isOn: $broadcast)
                                 .foregroundColor(Theme.textSecondary)
                                 .tint(Theme.accent)
                         }
 
                         Button("Send Transfer") {
-                            let fee = Int64(feeText) ?? 1000
+                            let fee: Int64
+                            if autoFee {
+                                fee = 0
+                            } else if let parsed = Int64(feeText.trimmingCharacters(in: .whitespaces)), parsed > 0 {
+                                fee = parsed
+                            } else {
+                                resultText = "Enter a positive manual fee or enable Auto Fee"
+                                return
+                            }
                             DispatchQueue.global(qos: .userInitiated).async {
                                 do {
                                     let amt = try Theme.parseRsria(amount)
@@ -109,7 +152,7 @@ struct WalletView: View {
                         TextField("Optional Memo", text: $burnMemo)
                             .textFieldStyle(.roundedBorder)
                         Button("Sign & Burn") {
-                            let fee = Int64(feeText) ?? 1000
+                            let fee: Int64 = autoFee ? 0 : (Int64(feeText.trimmingCharacters(in: .whitespaces)) ?? 0)
                             DispatchQueue.global(qos: .userInitiated).async {
                                 do {
                                     let amt = try Theme.parseRsria(burnAmount)
@@ -146,7 +189,10 @@ struct WalletView: View {
         guard let link = repo.pendingLink, link.action == "pay" else { return }
         toAddr = link.to
         amount = link.amount
-        if link.fee > 0 { feeText = String(link.fee) }
+        if link.fee > 0 {
+            autoFee = false
+            feeText = String(link.fee)
+        }
         repo.pendingLink = nil
     }
 }

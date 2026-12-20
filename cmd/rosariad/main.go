@@ -29,6 +29,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
 )
 
 func networkConfig(devnet bool) (uint32, pow.HashFunc) {
@@ -480,6 +481,9 @@ func cmdNode(args []string) error {
 	pruneKeep := fs.Uint64("prune-keep", 0, "keep only N recent block bodies (0 = archive mode)")
 	devnet := fs.Bool("devnet", false, "run with devnet (testnet + Argon2id + DAA)")
 	lan := fs.Bool("lan", false, "bind Core API on 0.0.0.0 for LAN (192.168.x.x) and enable mDNS auto-discovery")
+	minePubHex := fs.String("mine-pub", "", "optional miner 33-byte compressed pubkey hex to enable background block mining")
+	mineInterval := fs.Duration("mine-interval", 15*time.Second, "interval between mined blocks when --mine-pub is set")
+	mineThreads := fs.Int("mine-threads", 1, "worker threads when --mine-pub is set")
 	tuiMode := fs.Bool("tui", false, "launch interactive Node Configuration & Dashboard TUI")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -532,9 +536,26 @@ func cmdNode(args []string) error {
 	}
 	defer node.Close()
 
+	var minerPub [crypto.PubKeySize]byte
+	mineEnabled := strings.TrimSpace(*minePubHex) != ""
+	if mineEnabled {
+		var err error
+		minerPub, err = crypto.ParsePubKeyHex(*minePubHex)
+		if err != nil {
+			return fmt.Errorf("--mine-pub: %w", err)
+		}
+		if *mineInterval <= 0 {
+			*mineInterval = 15 * time.Second
+		}
+		if *mineThreads < 1 {
+			*mineThreads = 1
+		}
+	}
+
 	var boundRPC string
+	var apiSrv *api.Server
 	if *rpcAddr != "" {
-		apiSrv, err := api.NewServer(api.Config{
+		apiSrv, err = api.NewServer(api.Config{
 			ListenAddr: *rpcAddr,
 			AuthToken:  *rpcToken,
 			NetworkID:  netID,
@@ -548,6 +569,10 @@ func cmdNode(args []string) error {
 		}
 		defer apiSrv.Close(context.Background())
 		boundRPC = apiSrv.Addr()
+	}
+
+	if mineEnabled {
+		go runNodeMinerLoop(ctx, st, pool, node, apiSrv, netID, powFn, minerPub, *mineInterval, *mineThreads)
 	}
 
 	var lanAddrs []string
@@ -572,6 +597,92 @@ func cmdNode(args []string) error {
 
 	<-ctx.Done()
 	return nil
+}
+
+func runNodeMinerLoop(
+	ctx context.Context,
+	st *storage.Store,
+	pool *mempool.Pool,
+	node *p2p.Node,
+	apiSrv *api.Server,
+	netID uint32,
+	powFn pow.HashFunc,
+	minerPub [crypto.PubKeySize]byte,
+	interval time.Duration,
+	threads int,
+) {
+	mineOnce := func() {
+		tipH, tipHash := st.Tip()
+		nextH := tipH + 1
+		nextBits, prevTS, err := st.ExpectedNextBits()
+		if err != nil {
+			return
+		}
+		ts := uint64(time.Now().Unix())
+		if ts < prevTS {
+			ts = prevTS
+		}
+		var selected []types.Tx
+		var totalFees uint64
+		for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
+			if fee, _, err := st.ValidateTx(&cand); err == nil {
+				selected = append(selected, cand)
+				totalFees += fee
+			}
+		}
+		subsidy := economics.BlockSubsidy(netID, nextH)
+		var hbuf [8]byte
+		binary.LittleEndian.PutUint64(hbuf[:], nextH)
+		cb := types.Tx{
+			Version:   types.CurrentSchemaVersion,
+			NetworkID: netID,
+			Type:      types.TxTypeCoinbase,
+			Inputs:    []types.TxInput{{Signature: hbuf[:]}},
+			Outputs:   []types.TxOutput{{Value: subsidy + totalFees, RecipientPubKey: minerPub[:]}},
+		}
+		allTxs := append([]types.Tx{cb}, selected...)
+		txids := make([]types.Hash, len(allTxs))
+		for i := range allTxs {
+			txids[i] = allTxs[i].TxID()
+		}
+		blk := types.Block{
+			Header: types.BlockHeader{
+				Version:      types.CurrentSchemaVersion,
+				NetworkID:    netID,
+				Height:       nextH,
+				PreviousHash: tipHash,
+				MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
+				Timestamp:    ts,
+				Bits:         nextBits,
+			},
+			Transactions: allTxs,
+		}
+		if err := pow.SolveContext(ctx, &blk.Header, powFn, pow.WorkerConfig{
+			Threads:       threads,
+			ThrottlePause: 2 * time.Millisecond,
+		}); err != nil {
+			return
+		}
+		if err := st.ApplyBlock(&blk, subsidy); err != nil {
+			return
+		}
+		pool.RemoveConfirmed(selected)
+		if apiSrv != nil {
+			apiSrv.PublishBlock(&blk)
+		}
+		node.BroadcastBlock(&blk)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			mineOnce()
+		}
+	}
 }
 
 func main() {

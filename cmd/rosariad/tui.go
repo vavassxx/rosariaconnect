@@ -28,6 +28,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/termui"
 	"github.com/vavassxx/rosariaconnect/internal/types"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
 )
 
 // nodeTUIConfig stores all configurable parameters for launching rosariad node.
@@ -102,6 +103,7 @@ type nodeController struct {
 	pool    *mempool.Pool
 	node    *p2p.Node
 	apiSrv  *api.Server
+	ctx     context.Context
 	cancel  context.CancelFunc
 	rpcAddr string
 	logs    []string
@@ -198,6 +200,7 @@ func (c *nodeController) Start(cfg nodeTUIConfig) error {
 	c.pool = pool
 	c.node = n
 	c.apiSrv = apiSrv
+	c.ctx = ctx
 	c.cancel = cancel
 	c.rpcAddr = boundRPC
 	c.mu.Unlock()
@@ -245,7 +248,10 @@ func (c *nodeController) MineOne() (uint64, int64, error) {
 	}
 	cfg := c.cfg
 	st := c.store
+	pool := c.pool
 	n := c.node
+	apiSrv := c.apiSrv
+	ctx := c.ctx
 	netID := c.netID
 	powFn := c.powFn
 	c.mu.Unlock()
@@ -283,11 +289,23 @@ func (c *nodeController) MineOne() (uint64, int64, error) {
 	if ts < prevTS {
 		ts = prevTS
 	}
+
+	var selected []types.Tx
+	var totalFees uint64
+	if pool != nil {
+		for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
+			if fee, _, vErr := st.ValidateTx(&cand); vErr == nil {
+				selected = append(selected, cand)
+				totalFees += fee
+			}
+		}
+	}
+
 	subsidy := economics.BlockSubsidy(netID, nextH)
 	minerSub, nodeReward, relayReward := economics.SplitBlockSubsidy(subsidy, hasNode, hasRelay)
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextH)
-	outputs := []types.TxOutput{{Value: minerSub, RecipientPubKey: minerPub[:]}}
+	outputs := []types.TxOutput{{Value: minerSub + totalFees, RecipientPubKey: minerPub[:]}}
 	if hasNode && nodeReward > 0 {
 		outputs = append(outputs, types.TxOutput{Value: nodeReward, RecipientPubKey: nodePub[:]})
 	}
@@ -301,20 +319,25 @@ func (c *nodeController) MineOne() (uint64, int64, error) {
 		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
 		Outputs:   outputs,
 	}
+	allTxs := append([]types.Tx{cb}, selected...)
+	txids := make([]types.Hash, len(allTxs))
+	for i := range allTxs {
+		txids[i] = allTxs[i].TxID()
+	}
 	blk := types.Block{
 		Header: types.BlockHeader{
 			Version:      types.CurrentSchemaVersion,
 			NetworkID:    netID,
 			Height:       nextH,
 			PreviousHash: tipHash,
-			MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, []types.Hash{cb.TxID()}),
+			MerkleRoot:   types.ComputeMerkleRoot(netID, types.CurrentSchemaVersion, txids),
 			Timestamp:    ts,
 			Bits:         nextBits,
 		},
-		Transactions: []types.Tx{cb},
+		Transactions: allTxs,
 	}
 	start := time.Now()
-	if err := pow.SolveContext(context.Background(), &blk.Header, powFn, pow.WorkerConfig{
+	if err := pow.SolveContext(ctx, &blk.Header, powFn, pow.WorkerConfig{
 		Threads:       cfg.MineThreads,
 		ThrottlePause: 2 * time.Millisecond,
 	}); err != nil {
@@ -324,8 +347,14 @@ func (c *nodeController) MineOne() (uint64, int64, error) {
 	if err := st.ApplyBlock(&blk, subsidy); err != nil {
 		return 0, 0, err
 	}
+	if pool != nil {
+		pool.RemoveConfirmed(selected)
+	}
+	if apiSrv != nil {
+		apiSrv.PublishBlock(&blk)
+	}
 	n.BroadcastBlock(&blk)
-	c.log(fmt.Sprintf("Mined block #%d in %d ms", nextH, elapsed))
+	c.log(fmt.Sprintf("Mined block #%d (%d tx) in %d ms", nextH, len(allTxs), elapsed))
 	return nextH, elapsed, nil
 }
 

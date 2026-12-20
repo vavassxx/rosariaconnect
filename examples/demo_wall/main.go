@@ -624,7 +624,6 @@ func (s *wallServer) buildBoostURI(postID uint64) string {
 	q.Set("name", "Rosaria Wall VIP")
 	q.Set("to", s.tipPubKey)
 	q.Set("amount", "0.01")
-	q.Set("fee", "500000")
 	q.Set("memo", fmt.Sprintf("wall:%d", postID))
 	return "rosaria://pay?" + q.Encode()
 }
@@ -747,17 +746,11 @@ func (s *wallServer) handleSlotsDepositStart(w http.ResponseWriter, r *http.Requ
 	}
 	s.mu.Unlock()
 
-	snap := s.queryNode(r.Context())
-	fee := snap.EstFee
-	if fee < 500_000 {
-		fee = 500_000
-	}
 	cbURL := requestBaseURL(r) + "/api/slots/deposit/callback?dep=" + url.QueryEscape(depID)
 	q := url.Values{}
 	q.Set("name", "Rosaria 5x5 Slots")
 	q.Set("to", s.tipPubKey)
 	q.Set("amount", amtStr)
-	q.Set("fee", strconv.FormatUint(fee, 10))
 	q.Set("memo", "dep:"+depID)
 	q.Set("callback", cbURL)
 	payURI := "rosaria://pay?" + q.Encode()

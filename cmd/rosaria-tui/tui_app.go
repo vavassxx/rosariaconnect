@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -53,9 +54,11 @@ type inputState struct {
 	chatMsg      string
 	rpcURL       string
 	rpcToken     string
+	feeQuoteHint string
 	lastTxResult string
 	lastMineRes  string
 	lastNodeRes  string
+	lastDiscRes  string
 }
 
 type tuiApp struct {
@@ -87,7 +90,7 @@ func runTUI(sockPath string) error {
 		sockPath: sockPath,
 		in: inputState{
 			devnet:    true,
-			fee:       "1000",
+			fee:       "auto",
 			broadcast: true,
 		},
 	}
@@ -236,11 +239,11 @@ func (a *tuiApp) maxFocus() int {
 	}
 	switch a.tab {
 	case tabWallet:
-		return 8 // 0:sync, 1:toAddr, 2:amt, 3:fee, 4:broadcast, 5:sendBtn, 6:burnAmt, 7:burnMemo, 8:burnBtn
+		return 9 // 0:sync, 1:toAddr, 2:amt, 3:fee, 4:estFeeBtn, 5:broadcast, 6:sendBtn, 7:burnAmt, 8:burnMemo, 9:burnBtn
 	case tabChat:
 		return 4 // 0:relay, 1:chatTo, 2:chatMsg, 3:sendChat, 4:fetchChat
 	case tabNetwork:
-		return 2 // 0:mineOnce, 1:autoMineToggle, 2:checkNode
+		return 3 // 0:mineOnce, 1:autoMineToggle, 2:checkNode, 3:discoverLAN
 	case tabAlerts:
 		return 0 // 0:markAllRead
 	case tabSettings:
@@ -279,9 +282,9 @@ func (a *tuiApp) currentFieldPtr() *string {
 			return &a.in.amount
 		case 3:
 			return &a.in.fee
-		case 6:
-			return &a.in.burnAmt
 		case 7:
+			return &a.in.burnAmt
+		case 8:
 			return &a.in.burnMemo
 		}
 	case tabChat:
@@ -443,6 +446,14 @@ func (a *tuiApp) activateOnboarding() {
 	}
 }
 
+func parseFeeInput(raw string) (uint64, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" || s == "auto" || s == "0" {
+		return 0, nil
+	}
+	return strconv.ParseUint(s, 10, 64)
+}
+
 func (a *tuiApp) activateWallet() {
 	switch a.focus {
 	case 0:
@@ -450,18 +461,40 @@ func (a *tuiApp) activateWallet() {
 			a.setFlash(err.Error(), true)
 			return
 		}
-		a.setFlash("Synced local chain DB", false)
+		a.setFlash("Synced wallet balance", false)
 	case 4:
-		a.in.broadcast = !a.in.broadcast
-	case 5:
 		amt, err := parseRsria(a.in.amount)
 		if err != nil {
 			a.setFlash(err.Error(), true)
 			return
 		}
-		fee, err := strconv.ParseUint(strings.TrimSpace(a.in.fee), 10, 64)
+		var q struct {
+			Inputs int    `json:"inputs"`
+			Weight uint64 `json:"weight"`
+			MinFee uint64 `json:"min_fee"`
+			Fee    uint64 `json:"fee"`
+		}
+		if err := CallDaemon(a.sockPath, "estimate_fee", map[string]any{
+			"kind":   "transfer",
+			"to":     a.in.toAddr,
+			"amount": amt,
+		}, &q); err != nil {
+			a.setFlash(err.Error(), true)
+			return
+		}
+		a.in.feeQuoteHint = fmt.Sprintf("Min: %d base (%s) | Rec: %d | %d in, weight %d", q.MinFee, formatRsria(q.MinFee), q.Fee, q.Inputs, q.Weight)
+		a.setFlash("Fee estimated: "+a.in.feeQuoteHint, false)
+	case 5:
+		a.in.broadcast = !a.in.broadcast
+	case 6:
+		amt, err := parseRsria(a.in.amount)
 		if err != nil {
-			a.setFlash("Invalid fee", true)
+			a.setFlash(err.Error(), true)
+			return
+		}
+		fee, err := parseFeeInput(a.in.fee)
+		if err != nil {
+			a.setFlash("Invalid fee (enter 'auto' or base units)", true)
 			return
 		}
 		var res map[string]string
@@ -475,21 +508,21 @@ func (a *tuiApp) activateWallet() {
 			return
 		}
 		if txid := res["txid"]; txid != "" {
-			a.in.lastTxResult = "Broadcast TXID: " + txid
+			a.in.lastTxResult = fmt.Sprintf("Broadcast TXID: %s (fee=%s)", txid, res["fee"])
 		} else {
-			a.in.lastTxResult = "Signed TX: " + truncate(res["tx_hex"], 48)
+			a.in.lastTxResult = fmt.Sprintf("Signed TX: %s (fee=%s)", truncate(res["tx_hex"], 36), res["fee"])
 		}
 		a.refresh()
 		a.setFlash("Transfer completed", false)
-	case 8:
+	case 9:
 		amt, err := parseRsria(a.in.burnAmt)
 		if err != nil {
 			a.setFlash(err.Error(), true)
 			return
 		}
-		fee, err := strconv.ParseUint(strings.TrimSpace(a.in.fee), 10, 64)
+		fee, err := parseFeeInput(a.in.fee)
 		if err != nil {
-			a.setFlash("Invalid fee", true)
+			a.setFlash("Invalid fee (enter 'auto' or base units)", true)
 			return
 		}
 		var res map[string]string
@@ -502,7 +535,7 @@ func (a *tuiApp) activateWallet() {
 			a.setFlash(err.Error(), true)
 			return
 		}
-		a.in.lastTxResult = "Burn TX: " + truncate(res["txid"]+res["tx_hex"], 48)
+		a.in.lastTxResult = fmt.Sprintf("Burn TX: %s (fee=%s)", truncate(res["txid"]+res["tx_hex"], 36), res["fee"])
 		a.refresh()
 		a.setFlash("Burn completed", false)
 	}
@@ -561,6 +594,28 @@ func (a *tuiApp) activateNetwork() {
 		}
 		a.in.lastNodeRes = fmt.Sprintf("API %s | Net %.0f | Tip #%.0f", info["api_version"], info["network_id"], info["tip_height"])
 		a.setFlash("Connected to Core API node", false)
+	case 3:
+		a.setFlash("Scanning LAN for nodes...", false)
+		a.render()
+		var nodes []struct {
+			RPCURL string `json:"rpc_url"`
+			Host   string `json:"host"`
+		}
+		if err := CallDaemon(a.sockPath, "discover_nodes", map[string]int{"timeout_ms": 2500}, &nodes); err != nil {
+			a.setFlash(err.Error(), true)
+			return
+		}
+		if len(nodes) == 0 {
+			a.in.lastDiscRes = "No LAN nodes found"
+			a.setFlash("No LAN nodes found", false)
+			return
+		}
+		a.in.lastDiscRes = fmt.Sprintf("Found %d node(s): %s", len(nodes), nodes[0].RPCURL)
+		if nodes[0].RPCURL != "" {
+			a.in.rpcURL = nodes[0].RPCURL
+			_ = CallDaemon(a.sockPath, "set_config", map[string]any{"rpc_url": nodes[0].RPCURL}, &a.status)
+		}
+		a.setFlash(a.in.lastDiscRes, false)
 	}
 }
 
@@ -585,7 +640,11 @@ func (a *tuiApp) activateSettings() {
 			a.setFlash(err.Error(), true)
 			return
 		}
-		outPath := defaultDataDir() + "/wallet-export.json"
+		dir := a.status.DataDir
+		if dir == "" {
+			dir = defaultDataDir()
+		}
+		outPath := filepath.Join(dir, "wallet-export.json")
 		if err := os.WriteFile(outPath, []byte(backup), 0600); err != nil {
 			a.setFlash(err.Error(), true)
 			return
@@ -692,27 +751,29 @@ func (a *tuiApp) renderOnboarding(b *strings.Builder, w int) {
 
 func (a *tuiApp) renderWallet(b *strings.Builder, w int) {
 	drawBox(b, w, "Balance & Address", []string{
-		fmt.Sprintf("  Balance: %s  (Tip #%d)", formatRsria(a.status.Balance), a.status.TipHeight),
+		fmt.Sprintf("  Balance: %s  (%d UTXOs, Tip #%d)", formatRsria(a.status.Balance), a.status.UTXOCount, a.status.TipHeight),
 		fmt.Sprintf("  Address: %s", truncate(a.status.Address, w-14)),
-		"  " + renderButton("Sync Local Chain", a.focus == 0),
+		"  " + renderButton("Sync Wallet", a.focus == 0),
 	})
 	sendLines := []string{
 		renderField("Recipient Pub", a.in.toAddr, a.focus == 1, false, w),
 		renderField("Amount RSRIA", a.in.amount, a.focus == 2, false, w),
+		renderField("Fee (auto|base)", a.in.fee, a.focus == 3, false, w),
+		"  " + renderButton("Estimate Min Fee", a.focus == 4),
 	}
-	if a.status.ProMode {
-		sendLines = append(sendLines,
-			renderField("Fee (base)", a.in.fee, a.focus == 3, false, w),
-			renderField("Broadcast", boolStr(a.in.broadcast, "Yes (Core API)", "No (Offline hex)"), a.focus == 4, false, w),
-		)
+	if a.in.feeQuoteHint != "" {
+		sendLines = append(sendLines, "  "+truncate(a.in.feeQuoteHint, w-6))
 	}
-	sendLines = append(sendLines, "  "+renderButton("Send Transfer", a.focus == 5))
+	sendLines = append(sendLines,
+		renderField("Broadcast", boolStr(a.in.broadcast, "Yes (Core API)", "No (Offline hex)"), a.focus == 5, false, w),
+		"  "+renderButton("Send Transfer", a.focus == 6),
+	)
 	drawBox(b, w, "Send RSRIA", sendLines)
 
 	burnLines := []string{
-		renderField("Burn RSRIA", a.in.burnAmt, a.focus == 6, false, w),
-		renderField("Memo", a.in.burnMemo, a.focus == 7, false, w),
-		"  " + renderButton("Sign & Burn", a.focus == 8),
+		renderField("Burn RSRIA", a.in.burnAmt, a.focus == 7, false, w),
+		renderField("Memo", a.in.burnMemo, a.focus == 8, false, w),
+		"  " + renderButton("Sign & Burn", a.focus == 9),
 	}
 	if a.in.lastTxResult != "" {
 		burnLines = append(burnLines, "  Last: "+truncate(a.in.lastTxResult, w-10))
@@ -754,10 +815,13 @@ func (a *tuiApp) renderNetwork(b *strings.Builder, w int) {
 
 	nodeLines := []string{
 		fmt.Sprintf("  Core API: %s", a.status.RPCURL),
-		"  " + renderButton("Check Node Info", a.focus == 2),
+		"  " + renderButton("Check Node Info", a.focus == 2) + "  " + renderButton("Discover LAN Nodes", a.focus == 3),
 	}
 	if a.in.lastNodeRes != "" {
 		nodeLines = append(nodeLines, "  "+a.in.lastNodeRes)
+	}
+	if a.in.lastDiscRes != "" {
+		nodeLines = append(nodeLines, "  "+a.in.lastDiscRes)
 	}
 	drawBox(b, w, "Remote Node", nodeLines)
 }

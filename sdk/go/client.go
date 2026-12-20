@@ -115,12 +115,22 @@ func (c *Client) GetNetworkInfo(ctx context.Context) (NetworkInfo, error) {
 	return out, err
 }
 
-func (c *Client) EstimateFee(ctx context.Context, targetWeight uint64) (uint64, error) {
-	var out struct {
-		Fee uint64 `json:"fee"`
-	}
+// FeeEstimate represents the response from EstimateFee including per-weight rates.
+type FeeEstimate struct {
+	Fee             uint64 `json:"fee"`
+	MinFeePerWeight uint64 `json:"min_fee_per_weight"`
+	FeePerWeight    uint64 `json:"fee_per_weight"`
+}
+
+func (c *Client) EstimateFeeInfo(ctx context.Context, targetWeight uint64) (FeeEstimate, error) {
+	var out FeeEstimate
 	err := c.call(ctx, "EstimateFee", map[string]any{"target_weight": targetWeight}, &out)
-	return out.Fee, err
+	return out, err
+}
+
+func (c *Client) EstimateFee(ctx context.Context, targetWeight uint64) (uint64, error) {
+	info, err := c.EstimateFeeInfo(ctx, targetWeight)
+	return info.Fee, err
 }
 
 func (c *Client) GetUTXO(ctx context.Context, pubkeyHex string) ([]UTXO, error) {

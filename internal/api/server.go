@@ -455,7 +455,9 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 			p.TargetWeight = 350
 		}
 		return map[string]any{
-			"fee": s.pool.EstimateFee(p.TargetWeight, weight.MinBlockWeight),
+			"fee":                s.pool.EstimateFee(p.TargetWeight, weight.MinBlockWeight),
+			"min_fee_per_weight": s.pool.MinRelayFeePerWeight(),
+			"fee_per_weight":     s.pool.EstimateFeeRate(weight.MinBlockWeight),
 		}, nil
 
 	case "GetPeerInfo":

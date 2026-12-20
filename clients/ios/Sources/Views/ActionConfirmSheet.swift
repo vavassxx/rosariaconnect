@@ -83,6 +83,7 @@ struct ActionConfirmSheet: View {
 
     @State private var isProcessing = false
     @State private var errorMsg = ""
+    @State private var customFeeText = ""
 
     private var meta: (title: String, icon: String, swipe: String) {
         switch link.action.lowercased() {
@@ -122,7 +123,15 @@ struct ActionConfirmSheet: View {
                             detailRow("AMOUNT", val)
                         }
                         if link.action == "pay" {
-                            detailRow("NETWORK FEE", Theme.formatRsria(link.fee > 0 ? link.fee : 500_000))
+                            detailRow("NETWORK FEE", link.fee > 0 ? Theme.formatRsria(link.fee) : "Auto (exact min by tx weight)")
+                            TextField("Custom Fee (base units, blank = Auto)", text: $customFeeText)
+                                .keyboardType(.numberPad)
+                                .textFieldStyle(.roundedBorder)
+                                .onAppear {
+                                    if customFeeText.isEmpty && link.fee > 0 {
+                                        customFeeText = String(link.fee)
+                                    }
+                                }
                         }
                         if !link.memo.isEmpty { detailRow("MEMO", link.memo) }
                         if !link.challenge.isEmpty { detailRow("CHALLENGE", link.challenge) }
@@ -139,9 +148,10 @@ struct ActionConfirmSheet: View {
                     SwipeToConfirmSlider(label: meta.swipe, isProcessing: $isProcessing) {
                         isProcessing = true
                         errorMsg = ""
+                        let overrideFee = Int64(customFeeText.trimmingCharacters(in: .whitespaces)) ?? 0
                         DispatchQueue.global(qos: .userInitiated).async {
                             do {
-                                _ = try repo.executeDeepLink(link)
+                                _ = try repo.executeDeepLink(link, overrideFee: overrideFee)
                                 DispatchQueue.main.async {
                                     repo.pendingLink = nil
                                     dismiss()

@@ -70,13 +70,29 @@ class WalletFragment : Fragment() {
         sendBox.addView(Theme.heading(ctx, "Send RSRIA"))
         val (toTil, toEdit) = Theme.inputField(ctx, "Recipient PubKey (66 hex chars)")
         val (amtTil, amtEdit) = Theme.inputField(ctx, "Amount (RSRIA)", numeric = true)
-        val (feeTil, feeEdit) = Theme.inputField(ctx, "Fee (base units)", initial = "1000", numeric = true)
+        val autoFeeSwitch = SwitchMaterial(ctx).apply {
+            text = "Auto Fee (exact network minimum)"
+            setTextColor(Theme.TextPrimary)
+            isChecked = true
+        }
+        val (feeTil, feeEdit) = Theme.inputField(ctx, "Manual Fee (base units)", initial = "", numeric = true)
+        feeTil.visibility = View.GONE
+        val feeHintView = Theme.caption(ctx, "Auto calculates exact min fee by tx weight & UTXOs.", Theme.TextMuted, 11f).apply {
+            setPadding(0, 0, 0, ctx.dp(6))
+        }
+        autoFeeSwitch.setOnCheckedChangeListener { _, checked ->
+            feeTil.visibility = if (checked) View.GONE else View.VISIBLE
+        }
         repo.pendingLink?.let { link ->
             if (link.optString("action") == "pay") {
                 toEdit.setText(link.optString("to"))
                 amtEdit.setText(link.optString("amount"))
                 val f = link.optLong("fee", 0L)
-                if (f > 0L) feeEdit.setText(f.toString())
+                if (f > 0L) {
+                    autoFeeSwitch.isChecked = false
+                    feeTil.visibility = View.VISIBLE
+                    feeEdit.setText(f.toString())
+                }
                 repo.pendingLink = null
             }
         }
@@ -87,13 +103,45 @@ class WalletFragment : Fragment() {
         }
         sendBox.addView(toTil)
         sendBox.addView(amtTil)
+        sendBox.addView(autoFeeSwitch)
+        sendBox.addView(feeTil)
+        sendBox.addView(feeHintView)
+        sendBox.addView(Theme.secondaryButton(ctx, "Calculate Min Fee", Theme.Primary) {
+            val to = toEdit.text?.toString().orEmpty()
+            val amt = try {
+                Theme.parseRsria(amtEdit.text?.toString().orEmpty())
+            } catch (e: Exception) {
+                return@secondaryButton Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show()
+            }
+            repo.runAsync(
+                work = { repo.estimateTransferFee(to, amt) },
+                onSuccess = { q ->
+                    val minFee = q.optLong("min_fee", 0L)
+                    val recFee = q.optLong("fee", minFee)
+                    val weight = q.optLong("weight", 0L)
+                    val inputs = q.optInt("inputs", 0)
+                    feeHintView.text = "Min: $minFee base (${Theme.formatRsria(minFee)}) • Rec: $recFee • $inputs in, weight $weight"
+                    if (!autoFeeSwitch.isChecked) {
+                        feeEdit.setText(recFee.toString())
+                    }
+                },
+                onError = { Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show() }
+            )
+        })
         if (repo.proMode) {
-            sendBox.addView(feeTil)
             sendBox.addView(broadcastSwitch)
         }
         sendBox.addView(Theme.primaryButton(ctx, "Send Transfer") {
             val to = toEdit.text?.toString().orEmpty()
-            val fee = feeEdit.text?.toString()?.toLongOrNull() ?: 1000L
+            val fee = if (autoFeeSwitch.isChecked) {
+                0L
+            } else {
+                val parsed = feeEdit.text?.toString()?.trim()?.toLongOrNull()
+                if (parsed == null || parsed <= 0L) {
+                    return@primaryButton Toast.makeText(ctx, "Enter a positive manual fee or enable Auto Fee", Toast.LENGTH_SHORT).show()
+                }
+                parsed
+            }
             val amt = try {
                 Theme.parseRsria(amtEdit.text?.toString().orEmpty())
             } catch (e: Exception) {
@@ -112,7 +160,7 @@ class WalletFragment : Fragment() {
         })
         root.addView(sendCard)
 
-        // Burn Card (visible in Pro mode or collapsed secondary card)
+        // Burn Card
         val (burnCard, burnBox) = Theme.sectionCard(ctx)
         burnBox.addView(Theme.heading(ctx, "Burn RSRIA"))
         val (burnAmtTil, burnAmtEdit) = Theme.inputField(ctx, "Burn Amount (RSRIA)", numeric = true)
@@ -126,8 +174,13 @@ class WalletFragment : Fragment() {
                 return@secondaryButton Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show()
             }
             val memo = memoEdit.text?.toString().orEmpty()
+            val fee = if (autoFeeSwitch.isChecked) {
+                0L
+            } else {
+                feeEdit.text?.toString()?.trim()?.toLongOrNull() ?: 0L
+            }
             repo.runAsync(
-                work = { repo.burnCoins(amt, 1000L, memo, broadcastSwitch.isChecked) },
+                work = { repo.burnCoins(amt, fee, memo, broadcastSwitch.isChecked) },
                 onSuccess = { (hex, txid) ->
                     txResultView.text = if (txid != null) "Burn TXID:\n$txid" else "Signed Burn TX:\n${hex.take(64)}..."
                     txResultView.visibility = View.VISIBLE

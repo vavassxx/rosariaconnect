@@ -241,13 +241,28 @@ final class WalletRepository: ObservableObject {
     func burnCoins(amountBase: Int64, feeBase: Int64, memo: String, broadcast: Bool) throws -> String {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
-        let txHex = try callGo { MobileCreateBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().path, $0) }
+        let txHex: String
+        if broadcast && !rpcUrl.isEmpty,
+           let remoteTx = try? callGo({ MobileCreateRemoteBurnHex(backup, pass, amountBase, feeBase, memo, rpcUrl, rpcToken, $0) }) {
+            txHex = remoteTx
+        } else {
+            txHex = try callGo { MobileCreateBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().path, $0) }
+        }
         if broadcast && !rpcUrl.isEmpty {
             let txid = try callGo { MobileRemoteSubmitTx(rpcUrl, rpcToken, txHex, $0) }
             addLog("Broadcast BURN txid=\(txid)")
             return "Burn TXID:\n\(txid)"
         }
         return "Signed Burn TX:\n\(txHex.prefix(64))..."
+    }
+
+    func estimateTransferFee(toPubHex: String, amountBase: Int64) throws -> [String: Any] {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let raw = try callGo {
+            MobileEstimateTransferFeeJSON(backup, pass, toPubHex.trimmingCharacters(in: .whitespaces), amountBase, rpcUrl, rpcToken, chainDbFile().path, $0)
+        }
+        return (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
     }
 
     func mineBlock() throws -> String {
@@ -400,7 +415,7 @@ final class WalletRepository: ObservableObject {
         }
     }
 
-    func executeDeepLink(_ link: RosariaLink) throws -> String {
+    func executeDeepLink(_ link: RosariaLink, overrideFee: Int64 = 0) throws -> String {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
         let svcName = link.name.isEmpty ? "Service" : link.name
@@ -448,21 +463,8 @@ final class WalletRepository: ObservableObject {
             guard units > 0 else {
                 throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Amount must be > 0"])
             }
-            let fee: Int64
-            if link.fee > 0 {
-                fee = link.fee
-            } else {
-                var est: Int64 = 0
-                var fErr: NSError?
-                if !rpcUrl.isEmpty,
-                   MobileRemoteEstimateFee(rpcUrl, rpcToken, 500, &est, &fErr),
-                   fErr == nil,
-                   est > 0 {
-                    fee = max(est, 500_000)
-                } else {
-                    fee = 500_000
-                }
-            }
+            // 0 delegates exact weight-based network fee calculation to Go wallet core.
+            let fee: Int64 = overrideFee > 0 ? overrideFee : (link.fee > 0 ? link.fee : 0)
             let txHex: String
             if !rpcUrl.isEmpty,
                let remoteTx = try? callGo({ MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }) {

@@ -228,6 +228,31 @@ func (p *Pool) Revalidate(validator TxValidator) {
 	}
 }
 
+// MinRelayFeePerWeight returns the policy floor in base units per weight unit.
+func (p *Pool) MinRelayFeePerWeight() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cfg.MinRelayFeePerWeight
+}
+
+// EstimateFeeRate returns the integer fee-rate (base units per weight unit)
+// needed for inclusion in the next block of blockWeightLimit, never below MinRelayFeePerWeight.
+func (p *Pool) EstimateFeeRate(blockWeightLimit uint64) uint64 {
+	p.mu.RLock()
+	minRate := p.cfg.MinRelayFeePerWeight
+	p.mu.RUnlock()
+	const sampleWeight uint64 = 1000
+	est := p.EstimateFee(sampleWeight, blockWeightLimit)
+	if est == ^uint64(0) {
+		return minRate
+	}
+	rate := (est + sampleWeight - 1) / sampleWeight
+	if rate < minRate {
+		return minRate
+	}
+	return rate
+}
+
 // EstimateFee estimates the fee required for a transaction of targetWeight to be included
 // in the next block of blockWeightLimit, using integer arithmetic.
 func (p *Pool) EstimateFee(targetWeight, blockWeightLimit uint64) uint64 {

@@ -15,10 +15,13 @@ import (
 	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/discovery"
 	"github.com/vavassxx/rosariaconnect/internal/messenger"
 	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
+	"github.com/vavassxx/rosariaconnect/internal/weight"
+	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 )
 
 func parseNet(name string) (uint32, error) {
@@ -58,17 +61,20 @@ Usage:
   rosaria-wallet <command> [flags]
 
 Commands:
-  init        Create a new encrypted wallet (--wallet, --pass, --net regtest|testnet|mainnet)
-  restore     Restore an encrypted wallet from seed (--wallet, --seed, --pass, --net)
-  address     Print primary address and network identity (--wallet, --pass)
-  balance     Sync with chain DB and print balance (--wallet, --pass, --db)
-  send        Build and sign a TRANSFER transaction (--wallet, --pass, --db, --to, --amount, --fee)
-  burn        Build and sign a BURN transaction (--wallet, --pass, --db, --amount, --fee, --memo)
-  status      Check confirmation status of a transaction (--wallet, --pass, --db, --txid)
-  chat-relay  Run an off-chain E2EE store-and-forward relay (--listen)
-  chat-send   Send an E2EE message via a relay (--wallet, --pass, --relay, --to, --text)
-  chat-fetch  Fetch and decrypt E2EE messages from a relay (--wallet, --pass, --relay)
-  chat-settle Aggregate delivery receipts into one L1 TRANSFER (--wallet, --pass, --db, --receipts, --fee)`
+  init          Create a new encrypted wallet (--wallet, --pass, --net regtest|testnet|mainnet)
+  restore       Restore an encrypted wallet from seed (--wallet, --seed, --pass, --net)
+  address       Print primary address and network identity (--wallet, --pass)
+  balance       Sync with local DB or remote Core API (--wallet, --pass, --db | --rpc, --token)
+  estimate-fee  Estimate exact weight & min fee for a transfer (--wallet, --pass, --to, --amount, --db | --rpc)
+  send          Build, sign, and optionally broadcast a TRANSFER (--wallet, --pass, --to, --amount, --fee=0 auto, --db | --rpc)
+  burn          Build, sign, and optionally broadcast a BURN (--wallet, --pass, --amount, --fee=0 auto, --memo, --db | --rpc)
+  status        Check confirmation status of a transaction (--wallet, --pass, --db, --txid)
+  sign          Sign a service auth challenge (--wallet, --pass, --challenge)
+  discover      Discover RosariaConnect nodes on LAN (--net, --timeout)
+  chat-relay    Run an off-chain E2EE store-and-forward relay (--listen)
+  chat-send     Send an E2EE message via a relay (--wallet, --pass, --relay, --to, --text)
+  chat-fetch    Fetch and decrypt E2EE messages from a relay (--wallet, --pass, --relay)
+  chat-settle   Aggregate delivery receipts into one L1 TRANSFER (--wallet, --pass, --db, --receipts, --fee)`
 }
 
 func run(args []string) error {
@@ -85,12 +91,18 @@ func run(args []string) error {
 		return cmdAddress(args[1:])
 	case "balance":
 		return cmdBalance(args[1:])
+	case "estimate-fee":
+		return cmdEstimateFee(args[1:])
 	case "send":
 		return cmdSend(args[1:])
 	case "burn":
 		return cmdBurn(args[1:])
 	case "status":
 		return cmdStatus(args[1:])
+	case "sign":
+		return cmdSign(args[1:])
+	case "discover":
+		return cmdDiscover(args[1:])
 	case "chat-relay":
 		return cmdChatRelay(args[1:])
 	case "chat-send":
@@ -218,30 +230,55 @@ func syncWithDB(wPath, pass, dbPath string) (*wallet.Wallet, *storage.Store, err
 	return w, st, nil
 }
 
+func syncWallet(wPath, pass, dbPath, rpcURL, rpcToken string) (*wallet.Wallet, *storage.Store, error) {
+	if strings.TrimSpace(rpcURL) != "" {
+		w, err := loadWallet(wPath, pass)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := w.SyncFromRPC(ctx, rpcURL, rpcToken); err != nil {
+			if dbPath == "" {
+				return nil, nil, err
+			}
+			// Fallback to local DB when specified.
+			return syncWithDB(wPath, pass, dbPath)
+		}
+		return w, nil, nil
+	}
+	return syncWithDB(wPath, pass, dbPath)
+}
+
 func cmdBalance(args []string) error {
 	fs := flag.NewFlagSet("balance", flag.ContinueOnError)
 	wPath := fs.String("wallet", "", "encrypted wallet file path")
 	pass := fs.String("pass", "", "wallet passphrase")
 	dbPath := fs.String("db", "", "chain SQLite database path")
+	rpcURL := fs.String("rpc", "", "remote Core API URL (e.g. http://127.0.0.1:19778)")
+	rpcToken := fs.String("token", "", "Core API Bearer auth token")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
+	w, st, err := syncWallet(*wPath, *pass, *dbPath, *rpcURL, *rpcToken)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	if st != nil {
+		defer st.Close()
+	}
 	return printJSON(w.Summary())
 }
 
-func cmdSend(args []string) error {
-	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+func cmdEstimateFee(args []string) error {
+	fs := flag.NewFlagSet("estimate-fee", flag.ContinueOnError)
 	wPath := fs.String("wallet", "", "encrypted wallet file path")
 	pass := fs.String("pass", "", "wallet passphrase")
 	dbPath := fs.String("db", "", "chain SQLite database path")
+	rpcURL := fs.String("rpc", "", "remote Core API URL")
+	rpcToken := fs.String("token", "", "Core API Bearer auth token")
 	toHex := fs.String("to", "", "recipient 33-byte compressed pubkey hex")
 	amount := fs.Uint64("amount", 0, "amount in base units")
-	fee := fs.Uint64("fee", 0, "fee in base units")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -249,21 +286,83 @@ func cmdSend(args []string) error {
 	if err != nil {
 		return err
 	}
-	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
+	w, st, err := syncWallet(*wPath, *pass, *dbPath, *rpcURL, *rpcToken)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	if st != nil {
+		defer st.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rate, minRate := wallet.FetchFeeRate(ctx, *rpcURL, *rpcToken)
+	cancel()
+	quote, err := w.EstimateTransferFee(toPub, *amount, rate, minRate)
+	if err != nil {
+		return err
+	}
+	return printJSON(quote)
+}
 
-	tx, err := w.CreateTransfer(toPub, *amount, *fee)
+func cmdSend(args []string) error {
+	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	dbPath := fs.String("db", "", "chain SQLite database path")
+	rpcURL := fs.String("rpc", "", "remote Core API URL")
+	rpcToken := fs.String("token", "", "Core API Bearer auth token")
+	broadcast := fs.Bool("broadcast", true, "broadcast transaction via --rpc when set")
+	toHex := fs.String("to", "", "recipient 33-byte compressed pubkey hex")
+	amount := fs.Uint64("amount", 0, "amount in base units")
+	fee := fs.Uint64("fee", 0, "fee in base units (0 = auto exact network minimum)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	toPub, err := crypto.ParsePubKeyHex(*toHex)
 	if err != nil {
 		return err
 	}
+	w, st, err := syncWallet(*wPath, *pass, *dbPath, *rpcURL, *rpcToken)
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		defer st.Close()
+	}
+
+	var tx types.Tx
+	usedFee := *fee
+	if *fee == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, *rpcURL, *rpcToken)
+		cancel()
+		var quote wallet.FeeQuote
+		tx, quote, err = w.CreateTransferAuto(toPub, *amount, rate, minRate)
+		usedFee = quote.Fee
+	} else {
+		tx, err = w.CreateTransfer(toPub, *amount, *fee)
+	}
+	if err != nil {
+		return err
+	}
+	txHex := hex.EncodeToString(tx.MarshalCanonical())
 	txid := tx.TxID()
-	return printJSON(map[string]any{
+	out := map[string]any{
 		"txid":   hex.EncodeToString(txid[:]),
-		"tx_hex": hex.EncodeToString(tx.MarshalCanonical()),
-	})
+		"fee":    usedFee,
+		"weight": weight.TxWeight(&tx),
+		"tx_hex": txHex,
+	}
+	if *broadcast && strings.TrimSpace(*rpcURL) != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		submittedID, err := rosaria.NewClient(*rpcURL, *rpcToken).SubmitTransaction(ctx, txHex)
+		cancel()
+		if err != nil {
+			return err
+		}
+		out["broadcast"] = true
+		out["txid"] = submittedID
+	}
+	return printJSON(out)
 }
 
 func cmdBurn(args []string) error {
@@ -271,27 +370,100 @@ func cmdBurn(args []string) error {
 	wPath := fs.String("wallet", "", "encrypted wallet file path")
 	pass := fs.String("pass", "", "wallet passphrase")
 	dbPath := fs.String("db", "", "chain SQLite database path")
+	rpcURL := fs.String("rpc", "", "remote Core API URL")
+	rpcToken := fs.String("token", "", "Core API Bearer auth token")
+	broadcast := fs.Bool("broadcast", true, "broadcast transaction via --rpc when set")
 	amount := fs.Uint64("amount", 0, "amount in base units to burn")
-	fee := fs.Uint64("fee", 0, "fee in base units")
+	fee := fs.Uint64("fee", 0, "fee in base units (0 = auto exact network minimum)")
 	memo := fs.String("memo", "", "optional burn memo (<= 256 bytes)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	w, st, err := syncWithDB(*wPath, *pass, *dbPath)
+	w, st, err := syncWallet(*wPath, *pass, *dbPath, *rpcURL, *rpcToken)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	if st != nil {
+		defer st.Close()
+	}
 
-	tx, err := w.CreateBurn(*amount, *fee, *memo)
+	var tx types.Tx
+	usedFee := *fee
+	if *fee == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, *rpcURL, *rpcToken)
+		cancel()
+		var quote wallet.FeeQuote
+		tx, quote, err = w.CreateBurnAuto(*amount, *memo, rate, minRate)
+		usedFee = quote.Fee
+	} else {
+		tx, err = w.CreateBurn(*amount, *fee, *memo)
+	}
 	if err != nil {
 		return err
 	}
+	txHex := hex.EncodeToString(tx.MarshalCanonical())
 	txid := tx.TxID()
-	return printJSON(map[string]any{
+	out := map[string]any{
 		"txid":   hex.EncodeToString(txid[:]),
-		"tx_hex": hex.EncodeToString(tx.MarshalCanonical()),
+		"fee":    usedFee,
+		"weight": weight.TxWeight(&tx),
+		"tx_hex": txHex,
+	}
+	if *broadcast && strings.TrimSpace(*rpcURL) != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		submittedID, err := rosaria.NewClient(*rpcURL, *rpcToken).SubmitTransaction(ctx, txHex)
+		cancel()
+		if err != nil {
+			return err
+		}
+		out["broadcast"] = true
+		out["txid"] = submittedID
+	}
+	return printJSON(out)
+}
+
+func cmdSign(args []string) error {
+	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
+	wPath := fs.String("wallet", "", "encrypted wallet file path")
+	pass := fs.String("pass", "", "wallet passphrase")
+	challenge := fs.String("challenge", "", "service auth challenge string")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*challenge) == "" {
+		return errors.New("--challenge is required")
+	}
+	w, err := loadWallet(*wPath, *pass)
+	if err != nil {
+		return err
+	}
+	pubHex, sigHex, err := w.SignAuthChallenge(*challenge)
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]string{
+		"challenge": *challenge,
+		"pubkey":    pubHex,
+		"signature": sigHex,
 	})
+}
+
+func cmdDiscover(args []string) error {
+	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
+	netName := fs.String("net", "devnet", "network (regtest|testnet|devnet|mainnet)")
+	timeout := fs.Duration("timeout", 2500*time.Millisecond, "LAN discovery listen duration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	netID, err := parseNet(*netName)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	nodes := discovery.DiscoverAll(ctx, netID, discovery.LANProvider{})
+	return printJSON(nodes)
 }
 
 func cmdStatus(args []string) error {
