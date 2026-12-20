@@ -227,7 +227,9 @@ func (c *nodeController) Stop() {
 	c.mu.Unlock()
 
 	if apiSrv != nil {
-		_ = apiSrv.Close(context.Background())
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = apiSrv.Close(closeCtx)
+		closeCancel()
 	}
 	if n != nil {
 		_ = n.Close()

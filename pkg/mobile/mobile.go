@@ -1380,7 +1380,9 @@ func StopNodeAndRelay() error {
 		return nil
 	}
 	if h.apiSrv != nil {
-		_ = h.apiSrv.Close(context.Background())
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = h.apiSrv.Close(closeCtx)
+		closeCancel()
 	}
 	h.cancel()
 	if h.relay != nil {

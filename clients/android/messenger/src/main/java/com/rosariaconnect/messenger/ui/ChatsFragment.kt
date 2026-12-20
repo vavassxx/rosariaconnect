@@ -91,12 +91,16 @@ class ChatsFragment : Fragment() {
                 synced to repo.listChats()
             },
             onSuccess = { (synced, chats) ->
-                statusLine.text = "Synced $synced new message(s) • ${chats.size} chat(s)"
-                renderChats(chats)
+                if (isAdded) {
+                    statusLine.text = "Synced $synced new message(s) • ${chats.size} chat(s)"
+                    renderChats(chats)
+                }
             },
             onError = {
-                statusLine.text = "Sync warning: ${it.message}"
-                reloadChats()
+                if (isAdded) {
+                    statusLine.text = "Sync warning: ${it.message}"
+                    reloadChats()
+                }
             }
         )
     }
@@ -105,11 +109,13 @@ class ChatsFragment : Fragment() {
         repo.runAsync(
             work = { repo.listChats() },
             onSuccess = { chats ->
-                val tag = if (repo.isWalletLinked()) "Wallet Linked" else "Standalone Identity"
-                statusLine.text = "$tag • ${chats.size} chat(s)"
-                renderChats(chats)
+                if (isAdded) {
+                    val tag = if (repo.isWalletLinked()) "Wallet Linked" else "Standalone Identity"
+                    statusLine.text = "$tag • ${chats.size} chat(s)"
+                    renderChats(chats)
+                }
             },
-            onError = { statusLine.text = "Error: ${it.message}" }
+            onError = { if (isAdded) statusLine.text = "Error: ${it.message}" }
         )
     }
 
@@ -203,8 +209,8 @@ class ChatsFragment : Fragment() {
                 if (pub.isEmpty()) return@setPositiveButton
                 repo.runAsync(
                     work = { repo.openDirectChat(pub, alias) },
-                    onSuccess = { act.openChatThread(it) },
-                    onError = { Toast.makeText(ctx, "Failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                    onSuccess = { (activity as? MainActivity)?.openChatThread(it) },
+                    onError = { err -> context?.let { Toast.makeText(it, "Failed: ${err.message}", Toast.LENGTH_LONG).show() } }
                 )
             }
             .setNegativeButton("Cancel", null)
@@ -231,8 +237,8 @@ class ChatsFragment : Fragment() {
                 if (title.isEmpty() || members.isEmpty()) return@setPositiveButton
                 repo.runAsync(
                     work = { repo.createGroupChat(title, members) },
-                    onSuccess = { act.openChatThread(it) },
-                    onError = { Toast.makeText(ctx, "Failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                    onSuccess = { (activity as? MainActivity)?.openChatThread(it) },
+                    onError = { err -> context?.let { Toast.makeText(it, "Failed: ${err.message}", Toast.LENGTH_LONG).show() } }
                 )
             }
             .setNegativeButton("Cancel", null)

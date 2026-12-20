@@ -135,6 +135,7 @@ type wallServer struct {
 	housePriv  *secp256k1.PrivateKey
 
 	mu             sync.Mutex
+	payoutMu       sync.Mutex
 	nextID         uint64
 	posts          []wallPost
 	challenges     map[string]time.Time

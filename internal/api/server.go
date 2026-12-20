@@ -80,8 +80,15 @@ type Server struct {
 	upgrader  websocket.Upgrader
 	startedAt time.Time
 
-	subMu sync.Mutex
-	subs  map[*websocket.Conn]string // conn -> topic ("blocks", "services", or "all")
+	subMu  sync.Mutex
+	closed bool
+	subs   map[*wsClient]struct{}
+}
+
+type wsClient struct {
+	conn    *websocket.Conn
+	topic   string
+	writeMu sync.Mutex
 }
 
 // NewServer creates a Core API server. Non-loopback TCP binds require AuthToken.
@@ -98,7 +105,7 @@ func NewServer(cfg Config, store *storage.Store, pool *mempool.Pool, node *p2p.N
 		pool:      pool,
 		node:      node,
 		startedAt: time.Now(),
-		subs:      make(map[*websocket.Conn]string),
+		subs:      make(map[*wsClient]struct{}),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool {
 				if cfg.AuthToken != "" {
@@ -171,16 +178,18 @@ func (s *Server) SubscriberCount() int {
 
 // Close gracefully shuts down the server and closes active WebSocket subscribers.
 func (s *Server) Close(ctx context.Context) error {
+	var shutdownErr error
+	if s.srv != nil {
+		shutdownErr = s.srv.Shutdown(ctx)
+	}
 	s.subMu.Lock()
-	for c := range s.subs {
-		_ = c.Close()
-		delete(s.subs, c)
+	s.closed = true
+	for cl := range s.subs {
+		_ = cl.conn.Close()
+		delete(s.subs, cl)
 	}
 	s.subMu.Unlock()
-	if s.srv != nil {
-		return s.srv.Shutdown(ctx)
-	}
-	return nil
+	return shutdownErr
 }
 
 // PublishBlock notifies WebSocket subscribers of a newly connected block and its service events.
@@ -215,16 +224,27 @@ func (s *Server) broadcastEvent(topic string, ev Event) {
 		return
 	}
 	s.subMu.Lock()
-	defer s.subMu.Unlock()
-	for c, subTopic := range s.subs {
-		if subTopic != "all" && subTopic != topic {
-			continue
+	targets := make([]*wsClient, 0, len(s.subs))
+	for cl := range s.subs {
+		if cl.topic == "all" || cl.topic == topic {
+			targets = append(targets, cl)
 		}
-		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := c.WriteMessage(websocket.TextMessage, data); err != nil {
-			_ = c.Close()
-			delete(s.subs, c)
-		}
+	}
+	s.subMu.Unlock()
+
+	for _, cl := range targets {
+		go func(c *wsClient) {
+			c.writeMu.Lock()
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err := c.conn.WriteMessage(websocket.TextMessage, data)
+			c.writeMu.Unlock()
+			if err != nil {
+				_ = c.conn.Close()
+				s.subMu.Lock()
+				delete(s.subs, c)
+				s.subMu.Unlock()
+			}
+		}(cl)
 	}
 }
 
@@ -250,14 +270,20 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	cl := &wsClient{conn: c, topic: topic}
 	s.subMu.Lock()
-	s.subs[c] = topic
+	if s.closed {
+		s.subMu.Unlock()
+		_ = c.Close()
+		return
+	}
+	s.subs[cl] = struct{}{}
 	s.subMu.Unlock()
 
 	go func() {
 		defer func() {
 			s.subMu.Lock()
-			delete(s.subs, c)
+			delete(s.subs, cl)
 			s.subMu.Unlock()
 			_ = c.Close()
 		}()

@@ -58,8 +58,8 @@ class OnboardingFragment : Fragment() {
                         onPassphrase = { decryptedPass ->
                             repo.runAsync(
                                 work = { repo.unlock(decryptedPass) },
-                                onSuccess = { (requireActivity() as MainActivity).onWalletReady() },
-                                onError = { showError(it.message ?: "Biometric unlock failed") }
+                                onSuccess = { (activity as? MainActivity)?.onWalletReady() },
+                                onError = { if (isAdded) showError(it.message ?: "Biometric unlock failed") }
                             )
                         },
                         onError = { showError(it) }
@@ -71,8 +71,8 @@ class OnboardingFragment : Fragment() {
                 if (pass.isEmpty()) return@primaryButton showError("Passphrase required")
                 repo.runAsync(
                     work = { repo.unlock(pass) },
-                    onSuccess = { (requireActivity() as MainActivity).onWalletReady() },
-                    onError = { showError(it.message ?: "Invalid passphrase") }
+                    onSuccess = { (activity as? MainActivity)?.onWalletReady() },
+                    onError = { if (isAdded) showError(it.message ?: "Invalid passphrase") }
                 )
             })
             root.addView(card)
@@ -115,8 +115,8 @@ class OnboardingFragment : Fragment() {
             val netId = if (devnetSwitch.isChecked) WalletRepository.NET_DEVNET else WalletRepository.NET_REGTEST
             repo.runAsync(
                 work = { repo.createOrRestoreWallet(seed, pass, netId) },
-                onSuccess = { (requireActivity() as MainActivity).onWalletReady() },
-                onError = { showError(it.message ?: "Wallet initialization failed") }
+                onSuccess = { (activity as? MainActivity)?.onWalletReady() },
+                onError = { if (isAdded) showError(it.message ?: "Wallet initialization failed") }
             )
         }
         createBox.addView(Theme.rowButtons(ctx, genBtn, saveBtn))

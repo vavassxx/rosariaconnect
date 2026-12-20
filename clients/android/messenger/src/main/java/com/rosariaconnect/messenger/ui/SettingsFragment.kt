@@ -153,17 +153,19 @@ class SettingsFragment : Fragment() {
                 st to relays
             },
             onSuccess = { (st, relays) ->
-                pubKeyView.text = st.pubKey
-                linkStatusView.text = if (repo.isWalletLinked()) {
-                    val w = UiTheme.shortHex(repo.linkedWalletAddr(), 8)
-                    val rpc = repo.linkedRpcUrl().ifBlank { "local" }
-                    "Linked to RosariaConnect Wallet ($w) • Node: $rpc"
-                } else {
-                    "Standalone key (not linked). Tap 'Link Rosaria Wallet' to bind your wallet's derived messenger key & relay."
+                if (isAdded) {
+                    pubKeyView.text = st.pubKey
+                    linkStatusView.text = if (repo.isWalletLinked()) {
+                        val w = UiTheme.shortHex(repo.linkedWalletAddr(), 8)
+                        val rpc = repo.linkedRpcUrl().ifBlank { "local" }
+                        "Linked to RosariaConnect Wallet ($w) • Node: $rpc"
+                    } else {
+                        "Standalone key (not linked). Tap 'Link Rosaria Wallet' to bind your wallet's derived messenger key & relay."
+                    }
+                    renderRelays(relays)
                 }
-                renderRelays(relays)
             },
-            onError = { pubKeyView.text = "Error: ${it.message}" }
+            onError = { if (isAdded) pubKeyView.text = "Error: ${it.message}" }
         )
     }
 

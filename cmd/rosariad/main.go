@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -569,13 +570,23 @@ func cmdNode(args []string) error {
 		if err := apiSrv.Start(); err != nil {
 			return err
 		}
-		defer apiSrv.Close(context.Background())
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = apiSrv.Close(closeCtx)
+			closeCancel()
+		}()
 		boundRPC = apiSrv.Addr()
 	}
 
+	var minerWG sync.WaitGroup
 	if mineEnabled {
-		go runNodeMinerLoop(ctx, st, pool, node, apiSrv, netID, powFn, minerPub, *mineInterval, *mineThreads)
+		minerWG.Add(1)
+		go func() {
+			defer minerWG.Done()
+			runNodeMinerLoop(ctx, st, pool, node, apiSrv, netID, powFn, minerPub, *mineInterval, *mineThreads)
+		}()
 	}
+	defer minerWG.Wait()
 
 	var lanAddrs []string
 	for _, a := range node.Addrs() {

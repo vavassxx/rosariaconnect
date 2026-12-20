@@ -38,8 +38,9 @@ type IndexedService struct {
 
 // Indexer maintains an independent SQLite read model of on-chain service events.
 type Indexer struct {
-	mu sync.Mutex
-	db *sql.DB
+	mu     sync.Mutex
+	db     *sql.DB
+	closed bool
 }
 
 // Open opens or creates an independent indexer SQLite database at dbPath.
@@ -81,12 +82,11 @@ func Open(dbPath string) (*Indexer, error) {
 func (idx *Indexer) Close() error {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if idx.db == nil {
+	if idx.closed || idx.db == nil {
 		return nil
 	}
-	err := idx.db.Close()
-	idx.db = nil
-	return err
+	idx.closed = true
+	return idx.db.Close()
 }
 
 // Reset wipes all indexed state so the index can be rebuilt from height 0.

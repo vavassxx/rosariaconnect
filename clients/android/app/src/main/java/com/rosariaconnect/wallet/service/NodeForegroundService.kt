@@ -54,7 +54,11 @@ class NodeForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 stopNodeAndService()
                 return START_NOT_STICKY
@@ -77,73 +81,77 @@ class NodeForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START_MINER -> {
-                promoteToForeground("Starting background CPU miner (Keep-Awake)...")
-                acquireWakeLock()
                 val backup = intent.getByteArrayExtra(EXTRA_BACKUP)
                 val pass = intent.getStringExtra(EXTRA_PASS)
                 val db = intent.getStringExtra(EXTRA_DB)
                 val threads = intent.getLongExtra(EXTRA_MINER_THREADS, 1L).coerceIn(1L, 8L)
-                if (backup != null && pass != null && db != null) {
-                    executor.execute {
-                        try {
-                            Mobile.startBackgroundMiner(backup, pass, db, threads)
-                            updateNotification("Background CPU Miner active ($threads thread(s), Keep-Awake)")
-                        } catch (t: Throwable) {
-                            updateNotification("Miner error: ${t.message}")
-                        }
+                if (backup == null || pass == null || db == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                promoteToForeground("Starting background CPU miner (Keep-Awake)...")
+                acquireWakeLock()
+                executor.execute {
+                    try {
+                        Mobile.startBackgroundMiner(backup, pass, db, threads)
+                        updateNotification("Background CPU Miner active ($threads thread(s), Keep-Awake)")
+                    } catch (t: Throwable) {
+                        updateNotification("Miner error: ${t.message}")
                     }
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
 
+        val backup = intent.getByteArrayExtra(EXTRA_BACKUP)
+        val pass = intent.getStringExtra(EXTRA_PASS)
+        val db = intent.getStringExtra(EXTRA_DB)
+        if (backup == null || pass == null || db == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         promoteToForeground("Starting P2P Node + E2EE Relay (NAT traversal)...")
         acquireWakeLock()
 
-        val backup = intent?.getByteArrayExtra(EXTRA_BACKUP)
-        val pass = intent?.getStringExtra(EXTRA_PASS)
-        val db = intent?.getStringExtra(EXTRA_DB)
-        val listenP2P = intent?.getStringExtra(EXTRA_LISTEN_P2P).orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19777" }
-        val listenRelay = intent?.getStringExtra(EXTRA_LISTEN_RELAY).orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19888" }
-        val listenRPC = intent?.getStringExtra(EXTRA_LISTEN_RPC).orEmpty()
-        val rpcToken = intent?.getStringExtra(EXTRA_RPC_TOKEN).orEmpty()
-        val bootstrap = intent?.getStringExtra(EXTRA_BOOTSTRAP).orEmpty()
-        val remoteRpcUrl = intent?.getStringExtra(EXTRA_REMOTE_RPC_URL).orEmpty()
-        val remoteRpcToken = intent?.getStringExtra(EXTRA_REMOTE_RPC_TOKEN).orEmpty()
-        val enableLAN = intent?.getBooleanExtra(EXTRA_ENABLE_LAN, true) ?: true
-        val enableNAT = intent?.getBooleanExtra(EXTRA_ENABLE_NAT, true) ?: true
-        val pruneKeep = intent?.getLongExtra(EXTRA_PRUNE_KEEP, 0L) ?: 0L
+        val listenP2P = intent.getStringExtra(EXTRA_LISTEN_P2P).orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19777" }
+        val listenRelay = intent.getStringExtra(EXTRA_LISTEN_RELAY).orEmpty().ifBlank { "/ip4/0.0.0.0/tcp/19888" }
+        val listenRPC = intent.getStringExtra(EXTRA_LISTEN_RPC).orEmpty()
+        val rpcToken = intent.getStringExtra(EXTRA_RPC_TOKEN).orEmpty()
+        val bootstrap = intent.getStringExtra(EXTRA_BOOTSTRAP).orEmpty()
+        val remoteRpcUrl = intent.getStringExtra(EXTRA_REMOTE_RPC_URL).orEmpty()
+        val remoteRpcToken = intent.getStringExtra(EXTRA_REMOTE_RPC_TOKEN).orEmpty()
+        val enableLAN = intent.getBooleanExtra(EXTRA_ENABLE_LAN, true)
+        val enableNAT = intent.getBooleanExtra(EXTRA_ENABLE_NAT, true)
+        val pruneKeep = intent.getLongExtra(EXTRA_PRUNE_KEEP, 0L)
 
-        if (backup != null && pass != null && db != null) {
-            executor.execute {
-                try {
-                    var effectiveBootstrap = bootstrap
-                    if (effectiveBootstrap.isBlank() && remoteRpcUrl.isNotBlank()) {
-                        try {
-                            effectiveBootstrap = Mobile.resolveBootstrapFromRPC(remoteRpcUrl, remoteRpcToken)
-                        } catch (_: Throwable) {
-                        }
+        executor.execute {
+            try {
+                var effectiveBootstrap = bootstrap
+                if (effectiveBootstrap.isBlank() && remoteRpcUrl.isNotBlank()) {
+                    try {
+                        effectiveBootstrap = Mobile.resolveBootstrapFromRPC(remoteRpcUrl, remoteRpcToken)
+                    } catch (_: Throwable) {
                     }
-                    Mobile.startNodeAndRelay(
-                        backup,
-                        pass,
-                        db,
-                        listenP2P,
-                        listenRelay,
-                        listenRPC,
-                        rpcToken,
-                        effectiveBootstrap,
-                        enableLAN,
-                        enableNAT,
-                        pruneKeep
-                    )
-                    updateNotification("Node + Relay + Core API active (Keep-Awake)")
-                } catch (t: Throwable) {
-                    updateNotification("Node error: ${t.message}")
                 }
+                Mobile.startNodeAndRelay(
+                    backup,
+                    pass,
+                    db,
+                    listenP2P,
+                    listenRelay,
+                    listenRPC,
+                    rpcToken,
+                    effectiveBootstrap,
+                    enableLAN,
+                    enableNAT,
+                    pruneKeep
+                )
+                updateNotification("Node + Relay + Core API active (Keep-Awake)")
+            } catch (t: Throwable) {
+                updateNotification("Node error: ${t.message}")
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -152,9 +160,11 @@ class NodeForegroundService : Service() {
                 Mobile.stopBackgroundMiner()
                 Mobile.stopNodeAndRelay()
             } catch (_: Throwable) {
+            } finally {
+                releaseWakeLock()
             }
         }
-        releaseWakeLock()
+        executor.shutdown()
         super.onDestroy()
     }
 
@@ -216,6 +226,7 @@ class NodeForegroundService : Service() {
         nm.notify(NOTIF_ID, notif)
     }
 
+    @Synchronized
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -225,6 +236,7 @@ class NodeForegroundService : Service() {
         }
     }
 
+    @Synchronized
     private fun releaseWakeLock() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()

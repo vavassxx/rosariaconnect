@@ -160,8 +160,13 @@ class MessengerRepository(private val ctx: Context) {
         prefs.edit().putString(KEY_RPC_TOKEN_ENC, sealSecret(token.trim())).remove(KEY_RPC_TOKEN).apply()
     }
 
+    @Volatile
     var myPubKey: String = ""
         private set
+
+    fun shutdown() {
+        executor.shutdown()
+    }
 
     fun dbPath(): String = File(ctx.filesDir, "messenger.db").absolutePath
 

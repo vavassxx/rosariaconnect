@@ -5,7 +5,6 @@ struct NetworkView: View {
     @State private var mineOutput = "Miner: STOPPED"
     @State private var nodeOutput = "Not queried yet"
     @State private var embeddedOutput = "Status: STOPPED"
-    private let minerTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationStack {
@@ -195,11 +194,15 @@ struct NetworkView: View {
             }
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("Network")
-            .onReceive(minerTimer) { _ in
-                DispatchQueue.global(qos: .utility).async {
-                    if let raw = try? repo.minerStatus() {
-                        DispatchQueue.main.async { mineOutput = formatMinerStatus(raw) }
+            .task {
+                while !Task.isCancelled {
+                    let raw = await Task.detached(priority: .utility) {
+                        try? repo.minerStatus()
+                    }.value
+                    if let raw {
+                        mineOutput = formatMinerStatus(raw)
                     }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
                 }
             }
         }

@@ -53,16 +53,27 @@ func NewService(parentCtx context.Context, cfg ServiceConfig) (*Service, error) 
 	if err != nil {
 		return nil, err
 	}
+	ident := cfg.Identity
+	if ident == nil {
+		ident, _, err = crypto.GenerateKey()
+		if err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+	}
+	myPub := crypto.PubKeyCompressed(ident)
 	ctx, cancel := context.WithCancel(parentCtx)
 	svc := &Service{
 		store:      st,
+		myPub:      myPub,
+		myPubHex:   hex.EncodeToString(myPub[:]),
 		onIncoming: cfg.OnIncoming,
 		ctx:        ctx,
 		cancel:     cancel,
 	}
 	node, err := NewNode(ctx, Config{
 		ListenAddrs: cfg.ListenAddrs,
-		Identity:    cfg.Identity,
+		Identity:    ident,
 		EnableRelay: cfg.EnableRelay,
 		EnableNAT:   cfg.EnableNAT,
 		OnMessage:   svc.handleIncoming,
@@ -73,8 +84,6 @@ func NewService(parentCtx context.Context, cfg ServiceConfig) (*Service, error) 
 		return nil, err
 	}
 	svc.node = node
-	svc.myPub = node.PubKey()
-	svc.myPubHex = hex.EncodeToString(svc.myPub[:])
 	return svc, nil
 }
 

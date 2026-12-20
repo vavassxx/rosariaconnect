@@ -537,9 +537,10 @@ func (s *wallServer) handleSwapUpsertPool(w http.ResponseWriter, r *http.Request
 		CreatedAt:    time.Now().Unix(),
 	}
 	s.swapPools[aidHex] = p
+	poolResp := *p
 	s.mu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{"pool": p})
+	writeJSON(w, http.StatusOK, map[string]any{"pool": poolResp})
 }
 
 func (s *wallServer) handleSwapQuote(w http.ResponseWriter, r *http.Request) {
@@ -684,6 +685,7 @@ func (s *wallServer) handleSwapStart(w http.ResponseWriter, r *http.Request) {
 		clear(s.pendingSwaps)
 	}
 	s.pendingSwaps[swapID] = order
+	orderResp := *order
 	s.mu.Unlock()
 
 	cbURL := requestBaseURL(r) + "/api/swap/callback?sid=" + url.QueryEscape(swapID)
@@ -700,7 +702,7 @@ func (s *wallServer) handleSwapStart(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"swap_id":       swapID,
-		"order":         order,
+		"order":         orderResp,
 		"pay_uri":       payURI,
 		"formatted_in":  fmtIn,
 		"formatted_out": fmtOut,
@@ -778,8 +780,6 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Recompute exact output against current reserves with overflow protection.
-	origResRSRIA := pool.ReserveRSRIA
-	origResAsset := pool.ReserveAsset
 	var actualOut uint64
 	if order.Direction == "rsria_to_rna" {
 		actualOut, _ = calcSwapOut(order.AmountIn, pool.ReserveRSRIA, pool.ReserveAsset, pool.FeeBps)
@@ -821,17 +821,29 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 	dir := order.Direction
 	assetID := order.AssetID
 	userPub := order.UserPub
+	amtIn := order.AmountIn
 	hasHouse := s.housePriv != nil
 	s.mu.Unlock()
 
-	// Attempt live L1 settlement payout when --house-key-file is configured on this devnet host.
+	// Serialize live house payouts so concurrent swaps never double-spend the same house UTXOs.
+	s.payoutMu.Lock()
 	payoutTxID, payoutNote := s.executeHousePayout(r.Context(), dir, assetID, userPub, actualOut)
+	s.payoutMu.Unlock()
 
 	s.mu.Lock()
 	if hasHouse && payoutTxID == "" {
-		// Live payout failed: roll back pool reserves and order settlement so state stays consistent.
-		pool.ReserveRSRIA = origResRSRIA
-		pool.ReserveAsset = origResAsset
+		// Roll back strictly by inverse delta so concurrent settled swaps are preserved.
+		if dir == "rsria_to_rna" {
+			if pool.ReserveRSRIA >= amtIn {
+				pool.ReserveRSRIA -= amtIn
+			}
+			pool.ReserveAsset += actualOut
+		} else {
+			if pool.ReserveAsset >= amtIn {
+				pool.ReserveAsset -= amtIn
+			}
+			pool.ReserveRSRIA += actualOut
+		}
 		order.Done = false
 		order.InTxID = ""
 		delete(s.creditedTxIDs, txid)

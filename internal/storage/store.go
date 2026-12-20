@@ -49,6 +49,7 @@ type Options struct {
 type Store struct {
 	mu               sync.Mutex
 	db               *sql.DB
+	closed           bool
 	networkID        uint32
 	powFn            pow.HashFunc
 	daaParams        *daa.Params
@@ -114,12 +115,11 @@ func OpenWithOptions(dbPath string, networkID uint32, genesis types.Block, genes
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db == nil {
+	if s.closed || s.db == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.closed = true
+	return s.db.Close()
 }
 
 // Tip returns the current active chain height and block hash.

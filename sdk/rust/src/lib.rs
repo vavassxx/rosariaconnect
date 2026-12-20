@@ -2,8 +2,10 @@
 //! Zero external crate dependencies; communicates over HTTP/1.1 JSON-RPC 2.0.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum SdkError {
@@ -52,7 +54,12 @@ impl Client {
             method, params
         );
 
-        let mut stream = TcpStream::connect(&self.host_port)?;
+        let addr = self
+            .host_port
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| SdkError::Http("failed to resolve host_port".to_string()))?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
 
@@ -70,7 +77,7 @@ impl Client {
         stream.write_all(req.as_bytes())?;
 
         let mut resp = String::new();
-        stream.read_to_string(&mut resp)?;
+        stream.take(MAX_RESPONSE_BYTES).read_to_string(&mut resp)?;
         let (head, payload) = resp
             .split_once("\r\n\r\n")
             .ok_or_else(|| SdkError::Http("malformed HTTP response".to_string()))?;

@@ -104,7 +104,8 @@ class ChatFragment : Fragment() {
     }
 
     private fun renderInbox(messages: List<ChatMessage>) {
-        val ctx = requireContext()
+        val ctx = context ?: return
+        if (!isAdded) return
         inboxContainer.removeAllViews()
         if (messages.isEmpty()) {
             inboxContainer.addView(Theme.caption(ctx, "No new messages.", Theme.TextMuted))

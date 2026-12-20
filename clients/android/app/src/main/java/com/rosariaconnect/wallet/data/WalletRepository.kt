@@ -75,16 +75,24 @@ class WalletRepository(private val ctx: Context) {
     private val logLines = ArrayDeque<String>(60)
     val notifications = NotificationHelper(ctx)
     val biometrics = BiometricAuthHelper(ctx)
+    @Volatile
     var pendingLink: JSONObject? = null
 
+    @Volatile
     var sessionPassphrase: String? = null
         private set
 
+    @Volatile
     var cachedSummary: WalletSummary? = null
         private set
 
+    @Volatile
     var cachedTokens: List<TrackedToken> = emptyList()
         private set
+
+    fun shutdown() {
+        executor.shutdown()
+    }
 
     fun trackedAssetIds(): List<String> {
         val raw = prefs.getString(KEY_TRACKED_ASSETS, "") ?: ""
@@ -543,7 +551,9 @@ class WalletRepository(private val ctx: Context) {
         val intent = Intent(ctx, NodeForegroundService::class.java).apply {
             action = NodeForegroundService.ACTION_STOP
         }
-        ctx.startService(intent)
+        runCatching { ctx.startService(intent) }.onFailure {
+            runCatching { ctx.stopService(Intent(ctx, NodeForegroundService::class.java)) }
+        }
         addLog("Stopped Keep-Awake Node+Relay service")
     }
 
@@ -575,7 +585,9 @@ class WalletRepository(private val ctx: Context) {
         val intent = Intent(ctx, NodeForegroundService::class.java).apply {
             action = NodeForegroundService.ACTION_STOP_MINER
         }
-        ctx.startService(intent)
+        runCatching { ctx.startService(intent) }.onFailure {
+            runAsync(work = { Mobile.stopBackgroundMiner() }, onSuccess = {}, onError = {})
+        }
         addLog("Stopped background CPU miner")
     }
 

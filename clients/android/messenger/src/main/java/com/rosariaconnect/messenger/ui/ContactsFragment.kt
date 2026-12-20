@@ -96,8 +96,8 @@ class ContactsFragment : Fragment() {
             row.addView(UiTheme.primaryButton(ctx, "Chat") {
                 repo.runAsync(
                     work = { repo.openDirectChat(c.pubKey, c.alias) },
-                    onSuccess = { act.openChatThread(it) },
-                    onError = { Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show() }
+                    onSuccess = { (activity as? MainActivity)?.openChatThread(it) },
+                    onError = { err -> context?.let { Toast.makeText(it, err.message, Toast.LENGTH_LONG).show() } }
                 )
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(

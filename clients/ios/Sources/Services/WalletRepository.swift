@@ -64,7 +64,20 @@ final class WalletRepository: ObservableObject {
 
     let notifications = NotificationHelper()
     let biometrics = BiometricAuthHelper()
-    private(set) var sessionPassphrase: String?
+    private let passLock = NSLock()
+    private var _sessionPassphrase: String?
+    private(set) var sessionPassphrase: String? {
+        get {
+            passLock.lock()
+            defer { passLock.unlock() }
+            return _sessionPassphrase
+        }
+        set {
+            passLock.lock()
+            _sessionPassphrase = newValue
+            passLock.unlock()
+        }
+    }
 
     init() {
         let d = UserDefaults.standard
@@ -172,11 +185,15 @@ final class WalletRepository: ObservableObject {
 
     func lock() {
         sessionPassphrase = nil
-        keepAwake = false
-        var err: NSError?
-        MobileStopNodeAndRelay(&err)
-        isUnlocked = false
-        summary = nil
+        DispatchQueue.main.async {
+            self.keepAwake = false
+            self.isUnlocked = false
+            self.summary = nil
+        }
+        DispatchQueue.global(qos: .utility).async {
+            var err: NSError?
+            MobileStopNodeAndRelay(&err)
+        }
     }
 
     func syncLocal() throws {
@@ -388,10 +405,12 @@ final class WalletRepository: ObservableObject {
     }
 
     func stopNodeRelay() {
-        var err: NSError?
-        MobileStopNodeAndRelay(&err)
         DispatchQueue.main.async { self.keepAwake = false }
-        addLog("Stopped Node + Relay")
+        DispatchQueue.global(qos: .utility).async {
+            var err: NSError?
+            MobileStopNodeAndRelay(&err)
+            self.addLog("Stopped Node + Relay")
+        }
     }
 
     func startBackgroundMiner() throws -> String {

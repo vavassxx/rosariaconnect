@@ -78,8 +78,9 @@ type RelayEntry struct {
 
 // Store persists contacts, direct/group chats, message histories, and relays in SQLite.
 type Store struct {
-	mu sync.Mutex
-	db *sql.DB
+	mu     sync.Mutex
+	db     *sql.DB
+	closed bool
 }
 
 // OpenStore opens or creates the messenger SQLite database at dbPath with WAL durability.
@@ -120,12 +121,11 @@ func OpenStore(dbPath string) (*Store, error) {
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db == nil {
+	if s.closed || s.db == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.closed = true
+	return s.db.Close()
 }
 
 func (s *Store) migrate() error {

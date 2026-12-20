@@ -150,7 +150,10 @@ func (d *MessengerDaemon) tryPullWalletBridge() (*secp256k1.PrivateKey, error) {
 		RPCToken         string `json:"rpc_token"`
 		Relay            string `json:"relay"`
 	}
-	if err := CallDaemon(d.walletSock, "messenger_bridge", nil, &bridge); err != nil {
+	d.mu.Lock()
+	wsock := d.walletSock
+	d.mu.Unlock()
+	if err := CallDaemon(wsock, "messenger_bridge", nil, &bridge); err != nil {
 		return nil, err
 	}
 	raw, err := hex.DecodeString(strings.TrimSpace(bridge.MessengerPrivHex))
@@ -339,7 +342,9 @@ func (d *MessengerDaemon) dispatch(method string, raw json.RawMessage) (any, err
 		}
 		_ = json.Unmarshal(raw, &p)
 		if p.WalletSock != "" {
+			d.mu.Lock()
 			d.walletSock = p.WalletSock
+			d.mu.Unlock()
 		}
 		priv, err := d.tryPullWalletBridge()
 		if err != nil {

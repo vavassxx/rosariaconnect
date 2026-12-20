@@ -259,7 +259,10 @@ func (n *Node) gossip(msgType byte, payload []byte, exclude peer.ID) {
 				return
 			}
 			defer s.Close()
-			_ = writeFrame(s, msgType, payload)
+			_ = s.SetWriteDeadline(time.Now().Add(streamTimeout))
+			if err := writeFrame(s, msgType, payload); err != nil {
+				_ = s.Reset()
+			}
 		}(pid)
 	}
 }
