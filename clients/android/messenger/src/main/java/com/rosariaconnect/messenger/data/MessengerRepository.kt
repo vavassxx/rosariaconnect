@@ -84,7 +84,7 @@ class MessengerRepository(private val ctx: Context) {
         private const val KEY_LINK_STATE = "pending_link_state"
         private const val KEY_LINK_EXP = "pending_link_exp_ms"
         private const val KEYSTORE_ALIAS = "rosaria_messenger_aes_v1"
-        private const val LINK_TTL_MS = 180_000L
+        private const val LINK_TTL_MS = 300_000L
         const val MAX_ATTACHMENT_BYTES = 1024 * 1024 // 1 MiB protocol limit
     }
 
@@ -262,7 +262,7 @@ class MessengerRepository(private val ctx: Context) {
         prefs.edit()
             .putString(KEY_LINK_STATE, state)
             .putLong(KEY_LINK_EXP, System.currentTimeMillis() + LINK_TTL_MS)
-            .apply()
+            .commit()
         val callback = Uri.Builder()
             .scheme("rosaria-chat")
             .authority("linked")
@@ -275,7 +275,9 @@ class MessengerRepository(private val ctx: Context) {
             .appendQueryParameter("name", "Rosaria Messenger")
             .appendQueryParameter("callback", callback)
             .build()
-        return Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return Intent(Intent.ACTION_VIEW, uri).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        )
     }
 
     fun buildWalletPayIntent(toWalletAddr: String, memo: String = ""): Intent {
@@ -286,7 +288,9 @@ class MessengerRepository(private val ctx: Context) {
         if (memo.isNotBlank()) {
             b.appendQueryParameter("memo", memo.trim())
         }
-        return Intent(Intent.ACTION_VIEW, b.build()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return Intent(Intent.ACTION_VIEW, b.build()).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        )
     }
 
     fun status(): MessengerStatus {

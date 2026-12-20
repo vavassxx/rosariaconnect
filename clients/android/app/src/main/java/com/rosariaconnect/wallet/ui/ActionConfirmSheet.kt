@@ -470,7 +470,13 @@ object ActionConfirmSheet {
                             val intent = android.content.Intent(
                                 android.content.Intent.ACTION_VIEW,
                                 android.net.Uri.parse(redirectUri)
-                            ).setPackage("com.rosariaconnect.messenger")
+                            )
+                                .setPackage("com.rosariaconnect.messenger")
+                                .addFlags(
+                                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                        android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                )
                             activity.startActivity(intent)
                             onSuccess("Messenger linked to wallet", null)
                         } catch (e: Exception) {

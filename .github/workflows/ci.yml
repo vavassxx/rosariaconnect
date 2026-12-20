@@ -109,16 +109,25 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          MESSENGER_KEYSTORE_BASE64: ${{ secrets.MESSENGER_KEYSTORE_BASE64 }}
+          MESSENGER_KEYSTORE_PASSWORD: ${{ secrets.MESSENGER_KEYSTORE_PASSWORD }}
+          MESSENGER_KEY_ALIAS: ${{ secrets.MESSENGER_KEY_ALIAS }}
+          MESSENGER_KEY_PASSWORD: ${{ secrets.MESSENGER_KEY_PASSWORD }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/rosaria-release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
             chmod 600 "$ANDROID_KEYSTORE_PATH"
+            if [ -n "$MESSENGER_KEYSTORE_BASE64" ]; then
+              export MESSENGER_KEYSTORE_PATH="${RUNNER_TEMP}/messenger-release.keystore"
+              printf '%s' "$MESSENGER_KEYSTORE_BASE64" | base64 -d > "$MESSENGER_KEYSTORE_PATH"
+              chmod 600 "$MESSENGER_KEYSTORE_PATH"
+            fi
             gradle -p clients/android assembleRelease --no-daemon
             cp clients/android/app/build/outputs/apk/release/app-release.apk dist/rosaria-wallet-android.apk
             cp clients/android/messenger/build/outputs/apk/release/messenger-release.apk dist/rosaria-messenger-android.apk
-            rm -f "$ANDROID_KEYSTORE_PATH"
+            rm -f "$ANDROID_KEYSTORE_PATH" "${MESSENGER_KEYSTORE_PATH:-}"
           else
             gradle -p clients/android assembleDebug --no-daemon
             cp clients/android/app/build/outputs/apk/debug/app-debug.apk dist/rosaria-wallet-android-debug.apk

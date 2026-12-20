@@ -137,6 +137,7 @@ class MainActivity : AppCompatActivity() {
                             showRootFragment(ChatsFragment())
                         },
                         onError = {
+                            android.util.Log.w("RosariaMessenger", "Wallet link failed: ${it.message}")
                             Toast.makeText(this, "Wallet link failed: ${it.message}", Toast.LENGTH_LONG).show()
                         }
                     )

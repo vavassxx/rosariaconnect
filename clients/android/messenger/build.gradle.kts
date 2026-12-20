@@ -15,10 +15,10 @@ android {
         versionName = "0.1.0-devnet"
     }
 
-    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
-    val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
-    val ksAlias = System.getenv("ANDROID_KEY_ALIAS").orEmpty()
-    val ksKeyPass = System.getenv("ANDROID_KEY_PASSWORD").orEmpty()
+    val ksPath = (System.getenv("MESSENGER_KEYSTORE_PATH") ?: System.getenv("ANDROID_KEYSTORE_PATH"))?.trim().orEmpty()
+    val ksPass = System.getenv("MESSENGER_KEYSTORE_PASSWORD") ?: System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
+    val ksAlias = System.getenv("MESSENGER_KEY_ALIAS") ?: System.getenv("ANDROID_KEY_ALIAS").orEmpty()
+    val ksKeyPass = System.getenv("MESSENGER_KEY_PASSWORD") ?: System.getenv("ANDROID_KEY_PASSWORD").orEmpty()
     val hasReleaseSigning = ksPath.isNotEmpty() && file(ksPath).exists() && ksPass.isNotEmpty() && ksAlias.isNotEmpty()
 
     signingConfigs {

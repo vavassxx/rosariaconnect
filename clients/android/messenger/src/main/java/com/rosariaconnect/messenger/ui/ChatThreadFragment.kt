@@ -52,6 +52,7 @@ class ChatThreadFragment : Fragment() {
     private lateinit var messagesScroll: ScrollView
     private lateinit var messagesBox: LinearLayout
     private lateinit var inputEdit: EditText
+    private lateinit var sendBtn: View
     private lateinit var payBtn: View
     private var peerWalletAddr: String = ""
 
@@ -164,7 +165,8 @@ class ChatThreadFragment : Fragment() {
             }
         }
         composer.addView(inputEdit)
-        composer.addView(UiTheme.primaryButton(ctx, "Send") { sendText() })
+        sendBtn = UiTheme.primaryButton(ctx, "Send") { sendText() }
+        composer.addView(sendBtn)
         root.addView(composer)
 
         return root
@@ -225,14 +227,25 @@ class ChatThreadFragment : Fragment() {
     private fun sendText() {
         val text = inputEdit.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) return
-        inputEdit.setText("")
+        sendBtn.isEnabled = false
         repo.runAsync(
             work = {
                 repo.sendText(chatId, text)
                 repo.listMessages(chatId)
             },
-            onSuccess = { renderMessages(it) },
-            onError = { err -> context?.let { Toast.makeText(it, "Send failed: ${err.message}", Toast.LENGTH_LONG).show() } }
+            onSuccess = {
+                if (isAdded) {
+                    sendBtn.isEnabled = true
+                    inputEdit.setText("")
+                    renderMessages(it)
+                }
+            },
+            onError = { err ->
+                if (isAdded) {
+                    sendBtn.isEnabled = true
+                    context?.let { Toast.makeText(it, "Send failed: ${err.message}", Toast.LENGTH_LONG).show() }
+                }
+            }
         )
     }
 

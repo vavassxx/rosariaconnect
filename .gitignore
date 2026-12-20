@@ -9,3 +9,8 @@ sdk/rust/target/
 *.keystore
 *.jks
 *.p12
+clients/android/.gradle/
+clients/android/*/build/
+clients/android/*/libs/*.aar
+clients/android/*/libs/*.jar
+clients/android/local.properties
