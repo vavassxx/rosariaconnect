@@ -1,10 +1,21 @@
 import Foundation
 import Mobile
+import Security
 import UIKit
+
+struct PendingWalletLink: Identifiable {
+    let id = UUID()
+    let privHex: String
+    let walletAddr: String
+    let rpc: String
+    let token: String
+    let relay: String
+}
 
 /// Single ObservableObject mediating between SwiftUI Messenger views and the shared Go Mobile XCFramework.
 final class MessengerRepository: ObservableObject {
     static let maxAttachmentBytes = 1024 * 1024 // 1 MiB
+    private static let linkTTLSeconds: TimeInterval = 180
 
     @Published var selectedTab = 0
     @Published var myPubKey = ""
@@ -15,21 +26,67 @@ final class MessengerRepository: ObservableObject {
     @Published var contacts: [ContactItem] = []
     @Published var relays: [RelayItem] = []
     @Published var statusMessage = "E2EE P2P & Relay Messaging"
+    @Published var pendingWalletLink: PendingWalletLink?
 
     private let queue = DispatchQueue(label: "com.rosariaconnect.messenger.worker", qos: .userInitiated)
     private let defaults = UserDefaults.standard
 
-    // ponytail-debt: migrate messenger_priv_hex to iOS Keychain before mainnet release
+    private let keychainService = "com.rosariaconnect.messenger"
     private let keyPriv = "rosaria_messenger_priv_hex"
     private let keyLinked = "rosaria_messenger_linked"
     private let keyWalletAddr = "rosaria_messenger_wallet_addr"
     private let keyRpcUrl = "rosaria_messenger_rpc_url"
     private let keyRpcToken = "rosaria_messenger_rpc_token"
+    private let keyLinkState = "rosaria_messenger_link_state"
+    private let keyLinkExp = "rosaria_messenger_link_exp"
 
     init() {
         self.isWalletLinked = defaults.bool(forKey: keyLinked)
         self.linkedWalletAddr = defaults.string(forKey: keyWalletAddr) ?? ""
         self.linkedRpcUrl = defaults.string(forKey: keyRpcUrl) ?? ""
+    }
+
+    private func saveKeychain(account: String, value: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard !value.isEmpty, let data = value.data(using: .utf8) else { return }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(item as CFDictionary, nil)
+    }
+
+    private func loadKeychain(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var ref: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &ref) == errSecSuccess,
+              let data = ref as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func loadPrivHex() -> String {
+        if let kc = loadKeychain(account: keyPriv)?.trimmingCharacters(in: .whitespacesAndNewlines), kc.count == 64 {
+            return kc
+        }
+        // Migrate legacy plaintext UserDefaults entry if present.
+        if let legacy = defaults.string(forKey: keyPriv)?.trimmingCharacters(in: .whitespacesAndNewlines), legacy.count == 64 {
+            saveKeychain(account: keyPriv, value: legacy)
+            defaults.removeObject(forKey: keyPriv)
+            return legacy
+        }
+        return ""
     }
 
     private var dbPath: String {
@@ -48,10 +105,10 @@ final class MessengerRepository: ObservableObject {
     }
 
     private func ensureStartedSync() throws -> MessengerStatus {
-        var priv = (defaults.string(forKey: keyPriv) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var priv = loadPrivHex()
         if priv.count != 64 {
             priv = try callGo { MobileMessengerGenerateIdentityHex($0) }
-            defaults.set(priv, forKey: keyPriv)
+            saveKeychain(account: keyPriv, value: priv)
         }
         let stRaw = try callGo { MobileMessengerStatusJSON($0) }
         if let data = stRaw.data(using: .utf8),
@@ -136,35 +193,54 @@ final class MessengerRepository: ObservableObject {
         for item in comps.queryItems ?? [] {
             params[item.name] = item.value ?? ""
         }
+        let gotState = (params["state"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantState = defaults.string(forKey: keyLinkState) ?? ""
+        let exp = defaults.double(forKey: keyLinkExp)
+        guard !wantState.isEmpty, gotState == wantState, Date().timeIntervalSince1970 <= exp else {
+            DispatchQueue.main.async { self.statusMessage = "Rejected unsolicited or expired wallet link" }
+            return
+        }
         let priv = (params["messenger_priv"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard priv.count == 64 else { return }
 
-        let walletAddr = params["wallet_address"] ?? ""
-        let rpc = params["rpc"] ?? ""
-        let token = params["token"] ?? ""
-        let relay = params["relay"] ?? ""
-
-        defaults.set(priv, forKey: keyPriv)
-        defaults.set(true, forKey: keyLinked)
-        defaults.set(walletAddr, forKey: keyWalletAddr)
-        defaults.set(rpc, forKey: keyRpcUrl)
-        defaults.set(token, forKey: keyRpcToken)
-
         DispatchQueue.main.async {
-            self.isWalletLinked = true
-            self.linkedWalletAddr = walletAddr
-            self.linkedRpcUrl = rpc
+            self.pendingWalletLink = PendingWalletLink(
+                privHex: priv,
+                walletAddr: params["wallet_address"] ?? "",
+                rpc: params["rpc"] ?? "",
+                token: params["token"] ?? "",
+                relay: params["relay"] ?? ""
+            )
         }
+    }
+
+    func confirmPendingWalletLink() {
+        guard let link = pendingWalletLink else { return }
+        pendingWalletLink = nil
+        defaults.removeObject(forKey: keyLinkState)
+        defaults.removeObject(forKey: keyLinkExp)
+
+        saveKeychain(account: keyPriv, value: link.privHex)
+        saveKeychain(account: keyRpcToken, value: link.token)
+        defaults.removeObject(forKey: keyPriv)
+        defaults.removeObject(forKey: keyRpcToken)
+        defaults.set(true, forKey: keyLinked)
+        defaults.set(link.walletAddr, forKey: keyWalletAddr)
+        defaults.set(link.rpc, forKey: keyRpcUrl)
+
+        isWalletLinked = true
+        linkedWalletAddr = link.walletAddr
+        linkedRpcUrl = link.rpc
 
         queue.async {
             do {
-                let raw = try self.callGo { MobileMessengerStart(self.dbPath, priv, "/ip4/0.0.0.0/tcp/0", $0) }
+                let raw = try self.callGo { MobileMessengerStart(self.dbPath, link.privHex, "/ip4/0.0.0.0/tcp/0", $0) }
                 if let st = try? JSONDecoder().decode(MessengerStatus.self, from: Data(raw.utf8)) {
                     DispatchQueue.main.async { self.myPubKey = st.pubkey ?? "" }
                 }
-                if !relay.isEmpty {
+                if !link.relay.isEmpty {
                     var rErr: NSError?
-                    MobileMessengerAddRelay(relay, "Linked Wallet Relay", true, &rErr)
+                    MobileMessengerAddRelay(link.relay, "Linked Wallet Relay", true, &rErr)
                 }
                 self.refreshAllSync()
                 DispatchQueue.main.async {
@@ -178,12 +254,23 @@ final class MessengerRepository: ObservableObject {
     }
 
     func openWalletLink() {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let state = bytes.map { String(format: "%02x", $0) }.joined()
+        defaults.set(state, forKey: keyLinkState)
+        defaults.set(Date().timeIntervalSince1970 + Self.linkTTLSeconds, forKey: keyLinkExp)
+
+        var cb = URLComponents()
+        cb.scheme = "rosaria-chat"
+        cb.host = "linked"
+        cb.queryItems = [URLQueryItem(name: "state", value: state)]
+
         var comps = URLComponents()
         comps.scheme = "rosaria"
         comps.host = "messenger-link"
         comps.queryItems = [
             URLQueryItem(name: "name", value: "Rosaria Messenger"),
-            URLQueryItem(name: "callback", value: "rosaria-chat://linked"),
+            URLQueryItem(name: "callback", value: cb.string ?? "rosaria-chat://linked"),
         ]
         if let url = comps.url {
             UIApplication.shared.open(url, options: [:], completionHandler: nil)

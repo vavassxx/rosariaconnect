@@ -6,25 +6,91 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/uri"
 	"github.com/vavassxx/rosariaconnect/internal/wallet"
 )
 
+func newMockCoreRPC(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "SubmitTransaction":
+			var p struct {
+				TxHex string `json:"tx_hex"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			raw, err := hex.DecodeString(p.TxHex)
+			if err != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -1, "message": "bad hex"}})
+				return
+			}
+			var tx types.Tx
+			if err := tx.UnmarshalCanonical(raw); err != nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -1, "message": "bad tx"}})
+				return
+			}
+			id := tx.TxID()
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]string{"txid": hex.EncodeToString(id[:])}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -32601, "message": "not found"}})
+		}
+	}))
+}
+
+func makePaymentTxHex(t *testing.T, toPubHex string, value uint64) (string, string) {
+	t.Helper()
+	pub, err := crypto.ParsePubKeyHex(toPubHex)
+	if err != nil {
+		t.Fatalf("ParsePubKeyHex: %v", err)
+	}
+	tx := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkTestnet,
+		Type:      types.TxTypeTransfer,
+		Inputs:    []types.TxInput{{PrevOut: types.OutPoint{Vout: 0}}},
+		Outputs:   []types.TxOutput{{Value: value, RecipientPubKey: pub[:]}},
+	}
+	raw := tx.MarshalCanonical()
+	id := tx.TxID()
+	return hex.EncodeToString(id[:]), hex.EncodeToString(raw)
+}
+
 func TestDemoWallAutoCallbackLoginAndSlots5x5(t *testing.T) {
-	srv, err := newWallServer("http://127.0.0.1:1", "tok", types.NetworkTestnet, "")
+	mockRPC := newMockCoreRPC(t)
+	defer mockRPC.Close()
+
+	srv, err := newWallServer(mockRPC.URL, "secret-node-token", types.NetworkTestnet, "")
 	if err != nil {
 		t.Fatalf("newWallServer: %v", err)
 	}
 	h := srv.routes()
 
-	// 1. Request connect/auth challenge and validate both rosaria://connect and rosaria://sign URIs.
+	// 0. Ensure /api/status never leaks the backend RPC Bearer token.
 	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if strings.Contains(rec.Body.String(), "secret-node-token") {
+		t.Fatalf("/api/status leaked backend rpc token")
+	}
+
+	// 1. Request connect/auth challenge and validate both rosaria://connect and rosaria://sign URIs.
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/challenge", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("challenge status = %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "secret-node-token") {
+		t.Fatalf("/api/auth/challenge leaked backend rpc token")
 	}
 	var chResp struct {
 		SID        string `json:"sid"`
@@ -79,7 +145,7 @@ func TestDemoWallAutoCallbackLoginAndSlots5x5(t *testing.T) {
 		t.Fatalf("unexpected poll response: %s", rec.Body.String())
 	}
 
-	// 4. Start token deposit for 5x5 slots -> validate rosaria://pay URI -> deliver callback -> spin 5x5!
+	// 4. Start token deposit for 5x5 slots -> validate rosaria://pay URI -> reject fake txid -> accept verified tx_hex.
 	depStartBody, _ := json.Marshal(map[string]string{"amount": "0.5"})
 	req := httptest.NewRequest(http.MethodPost, "/api/slots/deposit/start", bytes.NewReader(depStartBody))
 	req.Header.Set("Authorization", "Bearer "+pollResp.SessionToken)
@@ -100,8 +166,18 @@ func TestDemoWallAutoCallbackLoginAndSlots5x5(t *testing.T) {
 		t.Fatalf("invalid slots pay_uri %q: %v", depResp.PayURI, err)
 	}
 
+	// Fabricated txid must be rejected.
 	fakeTxID := hex.EncodeToString(make([]byte, 32))
 	depCB, _ := json.Marshal(map[string]string{"txid": fakeTxID})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/slots/deposit/callback?dep="+depResp.DepID, bytes.NewReader(depCB)))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("expected fabricated deposit txid to be rejected")
+	}
+
+	// Verified payment tx_hex accepted by node succeeds.
+	txid, txHex := makePaymentTxHex(t, srv.tipPubKey, types.Coin/2)
+	depCB, _ = json.Marshal(map[string]string{"txid": txid, "tx_hex": txHex})
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/slots/deposit/callback?dep="+depResp.DepID, bytes.NewReader(depCB)))
 	if rec.Code != http.StatusOK {
@@ -140,14 +216,25 @@ func TestDemoWallAutoCallbackLoginAndSlots5x5(t *testing.T) {
 }
 
 func TestRosariaHomeRNACreateAndSwapFlow(t *testing.T) {
-	srv, err := newWallServer("http://127.0.0.1:1", "tok", types.NetworkTestnet, "")
+	mockRPC := newMockCoreRPC(t)
+	defer mockRPC.Close()
+
+	srv, err := newWallServer(mockRPC.URL, "tok", types.NetworkTestnet, "")
 	if err != nil {
 		t.Fatalf("newWallServer: %v", err)
 	}
 	h := srv.routes()
 
-	// Guest login to get session token.
+	// Unauthenticated pool overwrite must be rejected.
+	poolReq := httptest.NewRequest(http.MethodPost, "/api/swap/pool", strings.NewReader(`{"asset_id":"`+strings.Repeat("a", 64)+`","reserve_rsria":"1","reserve_asset":"1"}`))
 	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, poolReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/swap/pool, got %d", rec.Code)
+	}
+
+	// Guest login to get session token.
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/guest", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("guest auth = %d", rec.Code)
@@ -237,8 +324,18 @@ func TestRosariaHomeRNACreateAndSwapFlow(t *testing.T) {
 		t.Fatalf("invalid swap pay_uri %q: %v", sResp.PayURI, err)
 	}
 
-	txidHex := hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
-	cbBody, _ := json.Marshal(map[string]string{"txid": txidHex})
+	// Unverified fake txid must be rejected.
+	fakeID := hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+	cbBody, _ := json.Marshal(map[string]string{"txid": fakeID})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/swap/callback?sid="+sResp.SwapID, bytes.NewReader(cbBody)))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("expected unverified swap callback txid to be rejected")
+	}
+
+	// Verified payment tx_hex succeeds.
+	txidHex, txHex := makePaymentTxHex(t, srv.tipPubKey, types.Coin)
+	cbBody, _ = json.Marshal(map[string]string{"txid": txidHex, "tx_hex": txHex})
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/swap/callback?sid="+sResp.SwapID, bytes.NewReader(cbBody)))
 	if rec.Code != http.StatusOK {

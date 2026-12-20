@@ -414,16 +414,14 @@ func (s *Service) handleIncoming(m DecryptedMessage) {
 		gidHex := hex.EncodeToString(m.GroupID[:])
 		chatID = "group:" + gidHex
 		title := "Group " + gidHex[:8]
-		members := []string{s.myPubHex, senderHex}
+		var proposedMembers []string
 		if m.Kind == MsgKindGroup {
 			var gp groupWirePayload
 			if json.Unmarshal(m.Body, &gp) == nil {
 				if gp.Title != "" {
 					title = gp.Title
 				}
-				if len(gp.Members) > 0 {
-					members = gp.Members
-				}
+				proposedMembers = gp.Members
 				body = gp.Text
 			} else {
 				body = string(m.Body)
@@ -439,13 +437,43 @@ func (s *Service) handleIncoming(m DecryptedMessage) {
 		} else {
 			body = string(m.Body)
 		}
-		_ = s.store.UpsertChat(Chat{
-			ChatID:  chatID,
-			Kind:    ChatKindGroup,
-			Title:   title,
-			GroupID: gidHex,
-			Members: members,
-		})
+
+		// Never let untrusted incoming messages silently hijack an existing group's roster or title,
+		// and drop messages from senders who are not members of an already-known group.
+		existing, exists, _ := s.store.GetChat(chatID)
+		if exists {
+			isMember := false
+			for _, mem := range existing.Members {
+				if strings.EqualFold(mem, senderHex) {
+					isMember = true
+					break
+				}
+			}
+			if !isMember {
+				return
+			}
+		} else {
+			seen := map[string]bool{s.myPubHex: true, senderHex: true}
+			members := []string{s.myPubHex, senderHex}
+			for _, raw := range proposedMembers {
+				p, err := crypto.ParsePubKeyHex(raw)
+				if err != nil {
+					continue
+				}
+				h := hex.EncodeToString(p[:])
+				if !seen[h] {
+					seen[h] = true
+					members = append(members, h)
+				}
+			}
+			_ = s.store.UpsertChat(Chat{
+				ChatID:  chatID,
+				Kind:    ChatKindGroup,
+				Title:   title,
+				GroupID: gidHex,
+				Members: members,
+			})
+		}
 	} else {
 		chatID = "direct:" + senderHex
 		title := senderHex[:12] + "..."

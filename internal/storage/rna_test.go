@@ -275,3 +275,151 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		t.Fatalf("reopened asset mismatch: ok=%v rec=%+v", ok, rec2)
 	}
 }
+
+func TestReorgPreservesRNAUTXOAssetID(t *testing.T) {
+	privA, pubA, _ := crypto.GenerateKey()
+	_, pubB, _ := crypto.GenerateKey()
+
+	genBalance := uint64(20_000) * types.Coin
+	cb := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeCoinbase,
+		Inputs:    []types.TxInput{{Signature: []byte("rna-reorg-gen")}},
+		Outputs:   []types.TxOutput{{Value: genBalance, RecipientPubKey: pubA[:]}},
+	}
+	gen := types.Block{
+		Header: types.BlockHeader{
+			Version:    types.CurrentSchemaVersion,
+			NetworkID:  types.NetworkRegtest,
+			Height:     0,
+			MerkleRoot: types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, []types.Hash{cb.TxID()}),
+			Timestamp:  1765650000,
+			Bits:       pow.RegtestBits,
+		},
+		Transactions: []types.Tx{cb},
+	}
+	dbPath := filepath.Join(t.TempDir(), "rna_reorg.db")
+
+	st, err := Open(dbPath, types.NetworkRegtest, gen, genBalance)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Block 1: create RNA token with 1,000,000 units.
+	genTxID := cb.TxID()
+	regFee := ledger.AssetCreateMinRegFee
+	assetID := types.ComputeAssetID(types.NetworkRegtest, types.CurrentSchemaVersion, pubA[:], 77)
+	createTx := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeAssetCreate,
+		Inputs:    []types.TxInput{{PrevOut: types.OutPoint{TxID: genTxID, Vout: 0}, PubKey: pubA[:]}},
+		Outputs: []types.TxOutput{
+			{Value: genBalance - regFee - 1000, RecipientPubKey: pubA[:]},
+			{Value: 1_000_000, RecipientPubKey: pubA[:], AssetID: assetID},
+		},
+		Payload: types.AssetCreatePayload{
+			Nonce:         77,
+			Name:          "Reorg Token",
+			Symbol:        "RORG",
+			Decimals:      0,
+			InitialSupply: 1_000_000,
+			MaxSupply:     1_000_000,
+			CreatorPubKey: pubA[:],
+		}.MarshalCanonical(),
+	}
+	signTxInputs(t, &createTx, privA)
+	blk1 := makeMineBlock(st, pubA, []types.Tx{createTx}, ledger.RegtestBlockReward)
+	if err := st.ApplyBlock(&blk1, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock blk1: %v", err)
+	}
+
+	// Branch A (block 2A): spend the RNA UTXO to B.
+	rsriaOP := types.OutPoint{TxID: createTx.TxID(), Vout: 0}
+	assetOP := types.OutPoint{TxID: createTx.TxID(), Vout: 1}
+	xferTx := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeTransfer,
+		Inputs: []types.TxInput{
+			{PrevOut: rsriaOP, PubKey: pubA[:]},
+			{PrevOut: assetOP, PubKey: pubA[:]},
+		},
+		Outputs: []types.TxOutput{
+			{Value: genBalance - regFee - 2000, RecipientPubKey: pubA[:]},
+			{Value: 1_000_000, RecipientPubKey: pubB[:], AssetID: assetID},
+		},
+	}
+	signTxInputs(t, &xferTx, privA, privA)
+	blk2A := makeMineBlock(st, pubA, []types.Tx{xferTx}, ledger.RegtestBlockReward)
+	if err := st.ApplyBlock(&blk2A, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock blk2A: %v", err)
+	}
+
+	// Branch B (blocks 2B + 3B built on top of blk1): heavier chain triggers reorg disconnecting blk2A.
+	blk1Hash := blk1.Header.Hash()
+	var h2, h3 [8]byte
+	binary.LittleEndian.PutUint64(h2[:], 2)
+	binary.LittleEndian.PutUint64(h3[:], 3)
+	cb2B := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeCoinbase,
+		Inputs:    []types.TxInput{{Signature: h2[:]}},
+		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: pubB[:]}},
+	}
+	blk2B := types.Block{
+		Header: types.BlockHeader{
+			Version:      types.CurrentSchemaVersion,
+			NetworkID:    types.NetworkRegtest,
+			Height:       2,
+			PreviousHash: blk1Hash,
+			MerkleRoot:   types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, []types.Hash{cb2B.TxID()}),
+			Timestamp:    blk1.Header.Timestamp + 10,
+			Bits:         blk1.Header.Bits,
+		},
+		Transactions: []types.Tx{cb2B},
+	}
+	pow.SolveWith(&blk2B.Header, pow.HashSHA256d)
+	if err := st.ApplyBlock(&blk2B, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock blk2B: %v", err)
+	}
+
+	cb3B := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeCoinbase,
+		Inputs:    []types.TxInput{{Signature: h3[:]}},
+		Outputs:   []types.TxOutput{{Value: ledger.RegtestBlockReward, RecipientPubKey: pubB[:]}},
+	}
+	blk3B := types.Block{
+		Header: types.BlockHeader{
+			Version:      types.CurrentSchemaVersion,
+			NetworkID:    types.NetworkRegtest,
+			Height:       3,
+			PreviousHash: blk2B.Header.Hash(),
+			MerkleRoot:   types.ComputeMerkleRoot(types.NetworkRegtest, types.CurrentSchemaVersion, []types.Hash{cb3B.TxID()}),
+			Timestamp:    blk2B.Header.Timestamp + 10,
+			Bits:         blk2B.Header.Bits,
+		},
+		Transactions: []types.Tx{cb3B},
+	}
+	pow.SolveWith(&blk3B.Header, pow.HashSHA256d)
+	if err := st.ApplyBlock(&blk3B, ledger.RegtestBlockReward); err != nil {
+		t.Fatalf("ApplyBlock blk3B: %v", err)
+	}
+
+	// Verify the restored RNA UTXO kept its exact AssetID and did NOT turn into native RSRIA!
+	restored, ok := st.utxo.Get(assetOP)
+	if !ok {
+		t.Fatalf("expected asset UTXO to be restored after reorg")
+	}
+	if restored.AssetID != assetID {
+		t.Fatalf("CRITICAL: reorg lost RNA AssetID! got %x, want %x", restored.AssetID, assetID)
+	}
+	if restored.Value != 1_000_000 {
+		t.Fatalf("unexpected restored value: %d", restored.Value)
+	}
+}

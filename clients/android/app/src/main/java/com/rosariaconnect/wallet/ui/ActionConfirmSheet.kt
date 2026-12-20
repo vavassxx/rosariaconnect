@@ -435,39 +435,36 @@ object ActionConfirmSheet {
             }
 
             "messenger-link" -> {
+                val cbParsed = android.net.Uri.parse(callback)
+                if (!cbParsed.scheme.equals("rosaria-chat", ignoreCase = true) ||
+                    !cbParsed.host.equals("linked", ignoreCase = true)
+                ) {
+                    onError("Rejected untrusted messenger-link callback (must be rosaria-chat://linked)")
+                    return
+                }
                 repo.runAsync(
                     work = {
                         val bridge = repo.exportMessengerBridge()
-                        if (callback.startsWith("http://") || callback.startsWith("https://")) {
-                            repo.postCallback(callback, bridge)
-                            ""
-                        } else {
-                            val sep = if (callback.contains("?")) "&" else "?"
-                            val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
-                            callback + sep +
-                                "messenger_priv=" + enc(bridge.optString("messenger_priv_hex")) +
-                                "&messenger_pub=" + enc(bridge.optString("messenger_pub")) +
-                                "&wallet_address=" + enc(bridge.optString("wallet_address")) +
-                                "&rpc=" + enc(bridge.optString("rpc_url")) +
-                                "&token=" + enc(bridge.optString("rpc_token")) +
-                                "&relay=" + enc(bridge.optString("relay"))
-                        }
+                        val b = cbParsed.buildUpon()
+                            .appendQueryParameter("messenger_priv", bridge.optString("messenger_priv_hex"))
+                            .appendQueryParameter("messenger_pub", bridge.optString("messenger_pub"))
+                            .appendQueryParameter("wallet_address", bridge.optString("wallet_address"))
+                            .appendQueryParameter("rpc", bridge.optString("rpc_url"))
+                            .appendQueryParameter("token", bridge.optString("rpc_token"))
+                            .appendQueryParameter("relay", bridge.optString("relay"))
+                        b.build().toString()
                     },
                     onSuccess = { redirectUri ->
                         repo.pendingLink = null
-                        if (redirectUri.isNotEmpty()) {
-                            try {
-                                val intent = android.content.Intent(
-                                    android.content.Intent.ACTION_VIEW,
-                                    android.net.Uri.parse(redirectUri)
-                                )
-                                activity.startActivity(intent)
-                                onSuccess("Messenger linked to wallet", null)
-                            } catch (e: Exception) {
-                                onError("Messenger app not installed: ${e.message}")
-                            }
-                        } else {
+                        try {
+                            val intent = android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(redirectUri)
+                            ).setPackage("com.rosariaconnect.messenger")
+                            activity.startActivity(intent)
                             onSuccess("Messenger linked to wallet", null)
+                        } catch (e: Exception) {
+                            onError("Rosaria Messenger app not installed: ${e.message}")
                         }
                     },
                     onError = { onError(it.message ?: "Messenger link failed") }

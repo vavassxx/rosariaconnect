@@ -617,15 +617,15 @@ final class WalletRepository: ObservableObject {
             return "Created RNA \(link.assetSymbol)"
 
         case "messenger-link":
+            guard var comps = URLComponents(string: link.callback),
+                  comps.scheme?.lowercased() == "rosaria-chat",
+                  comps.host?.lowercased() == "linked" else {
+                throw NSError(domain: "Rosaria", code: 403, userInfo: [NSLocalizedDescriptionKey: "Rejected untrusted messenger-link callback (must be rosaria-chat://linked)"])
+            }
             let raw = try callGo {
                 MobileWalletExportMessengerBridgeJSON(backup, pass, rpcUrl, rpcToken, relayMaddr, $0)
             }
-            if link.callback.hasPrefix("http://") || link.callback.hasPrefix("https://") {
-                var cbErr: NSError?
-                MobilePostCallbackJSON(link.callback, raw, &cbErr)
-                if let cbErr { throw cbErr }
-            } else if let dict = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
-                      var comps = URLComponents(string: link.callback) {
+            if let dict = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] {
                 var items = comps.queryItems ?? []
                 items.append(URLQueryItem(name: "messenger_priv", value: dict["messenger_priv_hex"] as? String ?? ""))
                 items.append(URLQueryItem(name: "messenger_pub", value: dict["messenger_pub"] as? String ?? ""))

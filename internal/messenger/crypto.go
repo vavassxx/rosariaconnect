@@ -67,8 +67,16 @@ func deriveSharedKey(priv *secp256k1.PrivateKey, pub *secp256k1.PublicKey, msgID
 	return key, nil
 }
 
-func innerSigHash(msgID [32]byte, recipient [crypto.PubKeySize]byte, kind uint8, body []byte) [32]byte {
-	return crypto.TaggedHash("RosariaConnect/Messenger/v1/msg", msgID[:], recipient[:], []byte{kind}, body)
+func innerSigHash(msgID [32]byte, recipient [crypto.PubKeySize]byte, kind uint8, groupID [32]byte, body []byte) [32]byte {
+	return crypto.TaggedHash("RosariaConnect/Messenger/v1/msg", msgID[:], recipient[:], []byte{kind}, groupID[:], body)
+}
+
+func envelopeAAD(msgID [32]byte, recipient [crypto.PubKeySize]byte, expiresAt int64) [40 + crypto.PubKeySize]byte {
+	var aad [40 + crypto.PubKeySize]byte
+	copy(aad[:32], msgID[:])
+	binary.LittleEndian.PutUint64(aad[32:40], uint64(expiresAt))
+	copy(aad[40:], recipient[:])
+	return aad
 }
 
 // EncryptEnvelope seals body for recipientPub using ephemeral secp256k1 ECDH + HKDF-SHA256 + AES-256-GCM,
@@ -98,7 +106,7 @@ func EncryptEnvelope(
 		return Envelope{}, err
 	}
 	senderPub := crypto.PubKeyCompressed(senderPriv)
-	sigHash := innerSigHash(msgID, recipientPub, kind, body)
+	sigHash := innerSigHash(msgID, recipientPub, kind, groupID, body)
 	sig, err := crypto.Sign(senderPriv, sigHash)
 	if err != nil {
 		return Envelope{}, err
@@ -131,10 +139,8 @@ func EncryptEnvelope(
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return Envelope{}, err
 	}
-	var aad [40]byte
-	copy(aad[:32], msgID[:])
-	binary.LittleEndian.PutUint64(aad[32:], uint64(time.Now().Add(ttl).Unix()))
-	expiresAt := int64(binary.LittleEndian.Uint64(aad[32:]))
+	expiresAt := time.Now().Add(ttl).Unix()
+	aad := envelopeAAD(msgID, recipientPub, expiresAt)
 	ct := gcm.Seal(nil, nonce[:], innerBytes, aad[:])
 
 	return Envelope{
@@ -149,6 +155,10 @@ func EncryptEnvelope(
 
 // DecryptEnvelope decrypts env using recipientPriv and verifies the sender's Schnorr signature.
 func DecryptEnvelope(recipientPriv *secp256k1.PrivateKey, env Envelope) (senderPub [crypto.PubKeySize]byte, kind uint8, groupID [32]byte, body []byte, err error) {
+	myPub := crypto.PubKeyCompressed(recipientPriv)
+	if env.RecipientPub != myPub {
+		return senderPub, 0, groupID, nil, ErrDecryptFailed
+	}
 	ephKey, err := secp256k1.ParsePubKey(env.EphemeralPub[:])
 	if err != nil {
 		return senderPub, 0, groupID, nil, ErrDecryptFailed
@@ -165,9 +175,7 @@ func DecryptEnvelope(recipientPriv *secp256k1.PrivateKey, env Envelope) (senderP
 	if err != nil {
 		return senderPub, 0, groupID, nil, ErrDecryptFailed
 	}
-	var aad [40]byte
-	copy(aad[:32], env.MsgID[:])
-	binary.LittleEndian.PutUint64(aad[32:], uint64(env.ExpiresAt))
+	aad := envelopeAAD(env.MsgID, myPub, env.ExpiresAt)
 
 	plain, err := gcm.Open(nil, env.Nonce[:], env.Ciphertext, aad[:])
 	if err != nil {
@@ -177,7 +185,7 @@ func DecryptEnvelope(recipientPriv *secp256k1.PrivateKey, env Envelope) (senderP
 	if err := json.Unmarshal(plain, &inner); err != nil {
 		return senderPub, 0, groupID, nil, ErrDecryptFailed
 	}
-	sigHash := innerSigHash(env.MsgID, env.RecipientPub, inner.Kind, inner.Body)
+	sigHash := innerSigHash(env.MsgID, myPub, inner.Kind, inner.GroupID, inner.Body)
 	if err := crypto.Verify(inner.SenderPub, sigHash, inner.Sig); err != nil {
 		return senderPub, 0, groupID, nil, ErrDecryptFailed
 	}

@@ -22,6 +22,19 @@ struct RosariaMessengerApp: App {
             .preferredColorScheme(.dark)
             .onAppear { repo.startIfNeeded() }
             .onOpenURL { url in repo.handleCallbackURL(url) }
+            .alert(
+                "Confirm Wallet Link",
+                isPresented: Binding(
+                    get: { repo.pendingWalletLink != nil },
+                    set: { if !$0 { repo.pendingWalletLink = nil } }
+                ),
+                presenting: repo.pendingWalletLink
+            ) { _ in
+                Button("Cancel", role: .cancel) { repo.pendingWalletLink = nil }
+                Button("Confirm Link") { repo.confirmPendingWalletLink() }
+            } message: { link in
+                Text("Replace this Messenger E2EE identity with the derived key from RosariaConnect Wallet (\(MessengerTheme.shortHex(link.walletAddr)))?")
+            }
         }
     }
 }

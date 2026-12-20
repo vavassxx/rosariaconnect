@@ -184,8 +184,9 @@ func Parse(raw string) (Request, error) {
 	case ActionMessengerLink:
 		req.Name = strings.TrimSpace(q.Get("name"))
 		req.Callback = strings.TrimSpace(q.Get("callback"))
-		if req.Callback == "" {
-			return Request{}, fmt.Errorf("%w: messenger-link requires callback", ErrInvalidParams)
+		cbURL, err := url.Parse(req.Callback)
+		if err != nil || !strings.EqualFold(cbURL.Scheme, "rosaria-chat") || !strings.EqualFold(cbURL.Host, "linked") {
+			return Request{}, fmt.Errorf("%w: messenger-link callback must use rosaria-chat://linked", ErrInvalidParams)
 		}
 
 	default:

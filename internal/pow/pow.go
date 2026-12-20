@@ -32,9 +32,13 @@ var ErrInvalidPoW = errors.New("pow: header hash exceeds target")
 type HashFunc func(h *types.BlockHeader) [32]byte
 
 // CompactToTarget converts a Bitcoin-style compact 32-bit target to a big.Int.
+// Exponents above 34 are rejected to prevent unbounded memory allocation on crafted bits.
 func CompactToTarget(bits uint32) *big.Int {
 	exponent := bits >> 24
 	mantissa := bits & 0x007fffff
+	if exponent > 34 {
+		return new(big.Int)
+	}
 	t := new(big.Int).SetUint64(uint64(mantissa))
 	if exponent <= 3 {
 		t.Rsh(t, uint(8*(3-exponent)))
@@ -73,7 +77,7 @@ var two256 = new(big.Int).Lsh(big.NewInt(1), 256)
 // BlockWork computes floor(2^256 / (target + 1)) for compact bits.
 func BlockWork(bits uint32) (*big.Int, error) {
 	target := CompactToTarget(bits)
-	if target.Sign() <= 0 {
+	if target.Sign() <= 0 || target.Cmp(two256) >= 0 {
 		return nil, ErrInvalidPoW
 	}
 	denom := new(big.Int).Add(target, big.NewInt(1))
@@ -130,10 +134,10 @@ func HashScryptParams(h *types.BlockHeader, n, r, p int) ([32]byte, error) {
 	return out, nil
 }
 
-// CheckWith verifies that fn(h) <= target(h.Bits).
+// CheckWith verifies that fn(h) <= target(h.Bits) and target < 2^256.
 func CheckWith(h *types.BlockHeader, fn HashFunc) error {
 	target := CompactToTarget(h.Bits)
-	if target.Sign() <= 0 {
+	if target.Sign() <= 0 || target.Cmp(two256) >= 0 {
 		return ErrInvalidPoW
 	}
 	digest := fn(h)

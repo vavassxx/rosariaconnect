@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/daa"
@@ -329,6 +330,9 @@ func (s *Store) ExpectedNextBits() (uint32, uint64, error) {
 	return s.expectedBitsForChild(s.tipHash, s.tipHeight+1)
 }
 
+// MaxFutureBlockTime bounds how far ahead of local wall-clock time a block timestamp may be (2 hours).
+const MaxFutureBlockTime uint64 = 2 * 3600
+
 func (s *Store) validateDAA(blk *types.Block) error {
 	wantBits, prevTS, err := s.expectedBitsForChild(blk.Header.PreviousHash, blk.Header.Height)
 	if err != nil {
@@ -336,6 +340,10 @@ func (s *Store) validateDAA(blk *types.Block) error {
 	}
 	if blk.Header.Timestamp < prevTS {
 		return fmt.Errorf("%w: %d < %d", ErrInvalidTimestamp, blk.Header.Timestamp, prevTS)
+	}
+	maxTS := uint64(time.Now().Unix()) + MaxFutureBlockTime
+	if blk.Header.Timestamp > maxTS {
+		return fmt.Errorf("%w: %d exceeds future limit %d", ErrInvalidTimestamp, blk.Header.Timestamp, maxTS)
 	}
 	if blk.Header.Bits != wantBits {
 		return fmt.Errorf("%w: got 0x%08x, want 0x%08x", ErrInvalidDifficulty, blk.Header.Bits, wantBits)
@@ -1150,7 +1158,10 @@ func buildUndo(preBlock *ledger.UTXOSet, blk *types.Block) []byte {
 	return encodeUndo(spent)
 }
 
-const undoRecordSize = 32 + 4 + 8 + crypto.PubKeySize + 8 + 1
+const (
+	undoRecordSizeV1 = 32 + 4 + 8 + crypto.PubKeySize + 8 + 1
+	undoRecordSize   = undoRecordSizeV1 + 32
+)
 
 func encodeUndo(spent []ledger.OwnedUTXO) []byte {
 	buf := make([]byte, 4+len(spent)*undoRecordSize)
@@ -1171,6 +1182,8 @@ func encodeUndo(spent []ledger.OwnedUTXO) []byte {
 			buf[off] = 1
 		}
 		off++
+		copy(buf[off:off+32], s.Entry.AssetID[:])
+		off += 32
 	}
 	return buf
 }
@@ -1180,7 +1193,13 @@ func decodeUndo(buf []byte) ([]ledger.OwnedUTXO, error) {
 		return nil, errors.New("storage: truncated undo header")
 	}
 	count := binary.LittleEndian.Uint32(buf[:4])
-	if len(buf) != 4+int(count)*undoRecordSize {
+	hasAssetID := true
+	switch uint64(len(buf)) {
+	case 4 + uint64(count)*undoRecordSize:
+		hasAssetID = true
+	case 4 + uint64(count)*undoRecordSizeV1:
+		hasAssetID = false
+	default:
 		return nil, errors.New("storage: corrupt undo length")
 	}
 	out := make([]ledger.OwnedUTXO, count)
@@ -1198,6 +1217,10 @@ func decodeUndo(buf []byte) ([]ledger.OwnedUTXO, error) {
 		off += 8
 		out[i].Entry.IsCoinbase = buf[off] != 0
 		off++
+		if hasAssetID {
+			copy(out[i].Entry.AssetID[:], buf[off:off+32])
+			off += 32
+		}
 	}
 	return out, nil
 }

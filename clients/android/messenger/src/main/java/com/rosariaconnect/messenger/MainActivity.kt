@@ -112,17 +112,32 @@ class MainActivity : AppCompatActivity() {
         val uri = intent?.data ?: return
         if (!uri.scheme.equals("rosaria-chat", ignoreCase = true)) return
         if (uri.host.equals("linked", ignoreCase = true)) {
-            repo.runAsync(
-                work = { repo.applyWalletLinkUri(uri) },
-                onSuccess = { st ->
-                    Toast.makeText(this, "Linked wallet identity ${UiTheme.shortHex(st.pubKey)}", Toast.LENGTH_LONG).show()
-                    bottomNav.selectedItemId = TAB_CHATS
-                    showRootFragment(ChatsFragment())
-                },
-                onError = {
-                    Toast.makeText(this, "Wallet link failed: ${it.message}", Toast.LENGTH_LONG).show()
+            if (!repo.verifyLinkState(uri)) {
+                Toast.makeText(this, "Rejected unsolicited or expired wallet link", Toast.LENGTH_LONG).show()
+                return
+            }
+            val walletAddr = uri.getQueryParameter("wallet_address").orEmpty()
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Confirm Wallet Link")
+                .setMessage(
+                    "Replace this Messenger E2EE identity with the derived key from RosariaConnect Wallet" +
+                        (if (walletAddr.isNotBlank()) " (${UiTheme.shortHex(walletAddr)})" else "") + "?"
+                )
+                .setPositiveButton("Confirm Link") { _, _ ->
+                    repo.runAsync(
+                        work = { repo.applyWalletLinkUri(uri) },
+                        onSuccess = { st ->
+                            Toast.makeText(this, "Linked wallet identity ${UiTheme.shortHex(st.pubKey)}", Toast.LENGTH_LONG).show()
+                            bottomNav.selectedItemId = TAB_CHATS
+                            showRootFragment(ChatsFragment())
+                        },
+                        onError = {
+                            Toast.makeText(this, "Wallet link failed: ${it.message}", Toast.LENGTH_LONG).show()
+                        }
+                    )
                 }
-            )
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 

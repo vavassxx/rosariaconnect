@@ -99,13 +99,14 @@ type pendingAuth struct {
 }
 
 type pendingDeposit struct {
-	ID        string
-	PubKey    string
-	AmountStr string
-	Chips     int64
-	TxID      string
-	Credited  bool
-	ExpiresAt time.Time
+	ID          string
+	PubKey      string
+	AmountStr   string
+	AmountUnits uint64
+	Chips       int64
+	TxID        string
+	Credited    bool
+	ExpiresAt   time.Time
 }
 
 type slotWinLine struct {
@@ -127,12 +128,13 @@ type slotSpinResult struct {
 }
 
 type wallServer struct {
-	client    *rosaria.Client
-	rpcURL    string
-	rpcToken  string
-	networkID uint32
-	tipPubKey string
-	housePriv *secp256k1.PrivateKey
+	client     *rosaria.Client
+	rpcURL     string
+	rpcToken   string
+	adminToken string
+	networkID  uint32
+	tipPubKey  string
+	housePriv  *secp256k1.PrivateKey
 
 	mu             sync.Mutex
 	nextID         uint64
@@ -167,6 +169,7 @@ func newWallServer(rpcURL, token string, networkID uint32, tipPubKey string) (*w
 		client:         rosaria.NewClient(rpcURL, token),
 		rpcURL:         rpcURL,
 		rpcToken:       token,
+		adminToken:     randomHex(16),
 		networkID:      networkID,
 		tipPubKey:      tipPubKey,
 		challenges:     make(map[string]time.Time),
@@ -281,9 +284,6 @@ func (s *wallServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	q := url.Values{}
 	q.Set("name", "Rosaria Home")
 	q.Set("rpc", s.rpcURL)
-	if s.rpcToken != "" {
-		q.Set("token", s.rpcToken)
-	}
 	q.Set("scope", "sign")
 	connectURI := "rosaria://connect?" + q.Encode()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -334,9 +334,6 @@ func (s *wallServer) handleAuthChallenge(w http.ResponseWriter, r *http.Request)
 	connectQ := url.Values{}
 	connectQ.Set("name", "Rosaria Wall & 5x5 Arcade")
 	connectQ.Set("rpc", s.rpcURL)
-	if s.rpcToken != "" {
-		connectQ.Set("token", s.rpcToken)
-	}
 	connectQ.Set("challenge", challenge)
 	connectQ.Set("callback", cbURL)
 	connectQ.Set("scope", "sign")
@@ -687,23 +684,28 @@ func (s *wallServer) handleBoostPost(w http.ResponseWriter, r *http.Request) {
 
 	cctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	proof, err := s.client.GetTxProof(cctx, txid)
+	verifiedTxID, blockHeight, blockHash, err := s.verifyPaymentTx(cctx, txid, "", "", 1, true)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("tx not confirmed on node yet: %v", err))
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("payment verification failed: %v", err))
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.creditedTxIDs[verifiedTxID] {
+		writeErr(w, http.StatusConflict, "txid already used")
+		return
+	}
 	for i := range s.posts {
 		if s.posts[i].ID == req.PostID {
+			s.creditedTxIDs[verifiedTxID] = true
 			s.posts[i].Gold = true
-			s.posts[i].GoldTxID = proof.TxID
-			s.posts[i].GoldHeight = proof.BlockHeight
+			s.posts[i].GoldTxID = verifiedTxID
+			s.posts[i].GoldHeight = blockHeight
 			writeJSON(w, http.StatusOK, map[string]any{
 				"post":         s.posts[i],
-				"block_height": proof.BlockHeight,
-				"block_hash":   proof.BlockHash,
+				"block_height": blockHeight,
+				"block_hash":   blockHash,
 			})
 			return
 		}
@@ -769,6 +771,11 @@ func (s *wallServer) handleSlotsDepositStart(w http.ResponseWriter, r *http.Requ
 		chips = 1
 	}
 
+	amtUnits, err := wallet.ParseAssetAmount(amtStr, 12)
+	if err != nil || amtUnits == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid RSRIA amount")
+		return
+	}
 	depID := randomHex(10)
 	exp := time.Now().Add(15 * time.Minute)
 	s.mu.Lock()
@@ -776,11 +783,12 @@ func (s *wallServer) handleSlotsDepositStart(w http.ResponseWriter, r *http.Requ
 		clear(s.pendingDeps)
 	}
 	s.pendingDeps[depID] = &pendingDeposit{
-		ID:        depID,
-		PubKey:    sess.PubKey,
-		AmountStr: amtStr,
-		Chips:     chips,
-		ExpiresAt: exp,
+		ID:          depID,
+		PubKey:      sess.PubKey,
+		AmountStr:   amtStr,
+		AmountUnits: amtUnits,
+		Chips:       chips,
+		ExpiresAt:   exp,
 	}
 	s.mu.Unlock()
 
@@ -825,16 +833,33 @@ func (s *wallServer) handleSlotsDepositCallback(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// If the wallet included raw signed tx_hex and node is online, also ensure it is submitted.
-	if req.TxHex != "" {
-		cctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		_, _ = s.client.SubmitTransaction(cctx, req.TxHex)
-		cancel()
+	s.mu.Lock()
+	dep, ok := s.pendingDeps[depID]
+	if !ok || time.Now().After(dep.ExpiresAt) {
+		s.mu.Unlock()
+		writeErr(w, http.StatusNotFound, "deposit session expired")
+		return
+	}
+	if dep.Credited {
+		bal := s.chipBalances[dep.PubKey]
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chips": bal})
+		return
+	}
+	minAmt := dep.AmountUnits
+	s.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	verifiedTxID, _, _, err := s.verifyPaymentTx(cctx, txid, req.TxHex, "", minAmt, false)
+	cancel()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unverified deposit transaction: %v", err))
+		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dep, ok := s.pendingDeps[depID]
+	dep, ok = s.pendingDeps[depID]
 	if !ok || time.Now().After(dep.ExpiresAt) {
 		writeErr(w, http.StatusNotFound, "deposit session expired")
 		return
@@ -843,17 +868,17 @@ func (s *wallServer) handleSlotsDepositCallback(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chips": s.chipBalances[dep.PubKey]})
 		return
 	}
-	if s.creditedTxIDs[txid] {
+	if s.creditedTxIDs[verifiedTxID] {
 		writeErr(w, http.StatusConflict, "txid already credited")
 		return
 	}
-	s.creditedTxIDs[txid] = true
-	dep.TxID = txid
+	s.creditedTxIDs[verifiedTxID] = true
+	dep.TxID = verifiedTxID
 	dep.Credited = true
 	s.chipBalances[dep.PubKey] += dep.Chips
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
-		"txid":  txid,
+		"txid":  verifiedTxID,
 		"added": dep.Chips,
 		"chips": s.chipBalances[dep.PubKey],
 	})
@@ -1152,6 +1177,7 @@ func main() {
 	netID := flag.Uint("network", uint(types.NetworkTestnet), "network_id (1=mainnet, 2=devnet, 3=regtest)")
 	tipPub := flag.String("tip-pubkey", "", "optional 33-byte compressed pubkey hex for VIP tip jar / slots / swap house")
 	houseKeyFile := flag.String("house-key-file", "", "optional rosariad keygen JSON file for live devnet Swap L1 counter-payouts")
+	adminToken := flag.String("admin-token", "", "optional admin token for privileged swap pool management (random if empty)")
 	flag.Parse()
 
 	var housePriv *secp256k1.PrivateKey
@@ -1171,6 +1197,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("init demo_wall: %v", err)
 	}
+	if strings.TrimSpace(*adminToken) != "" {
+		srv.adminToken = strings.TrimSpace(*adminToken)
+	}
 	srv.housePriv = housePriv
 	if err := validatePayURI(srv.buildBoostURI(1)); err != nil {
 		log.Fatalf("invalid pay uri: %v", err)
@@ -1183,6 +1212,7 @@ func main() {
 	}
 	log.Printf("Rosaria Home running on http://%s (Core API: %s, liveSwapPayout=%v)", *listen, *rpcURL, housePriv != nil)
 	log.Printf("House / Tip Jar PubKey: %s", srv.tipPubKey)
+	log.Printf("Admin Token (POST /api/swap/pool): %s", srv.adminToken)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

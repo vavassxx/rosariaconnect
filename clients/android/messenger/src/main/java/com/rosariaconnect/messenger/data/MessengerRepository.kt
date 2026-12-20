@@ -5,11 +5,20 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import com.rosariaconnect.mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.KeyStore
+import java.security.SecureRandom
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 data class ContactItem(
     val pubKey: String,
@@ -66,16 +75,90 @@ class MessengerRepository(private val ctx: Context) {
     companion object {
         private const val PREFS = "rosaria_messenger_prefs"
         private const val KEY_PRIV_HEX = "messenger_priv_hex"
+        private const val KEY_PRIV_ENC = "messenger_priv_enc"
         private const val KEY_WALLET_ADDR = "linked_wallet_addr"
         private const val KEY_RPC_URL = "linked_rpc_url"
         private const val KEY_RPC_TOKEN = "linked_rpc_token"
+        private const val KEY_RPC_TOKEN_ENC = "linked_rpc_token_enc"
         private const val KEY_LINKED = "wallet_linked"
+        private const val KEY_LINK_STATE = "pending_link_state"
+        private const val KEY_LINK_EXP = "pending_link_exp_ms"
+        private const val KEYSTORE_ALIAS = "rosaria_messenger_aes_v1"
+        private const val LINK_TTL_MS = 180_000L
         const val MAX_ATTACHMENT_BYTES = 1024 * 1024 // 1 MiB protocol limit
     }
 
     private val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+
+    private fun getOrCreateKeystoreKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun sealSecret(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey())
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(1 + cipher.iv.size + ct.size)
+        combined[0] = cipher.iv.size.toByte()
+        System.arraycopy(cipher.iv, 0, combined, 1, cipher.iv.size)
+        System.arraycopy(ct, 0, combined, 1 + cipher.iv.size, ct.size)
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    private fun openSecret(encoded: String): String? {
+        if (encoded.isBlank()) return null
+        return runCatching {
+            val combined = Base64.decode(encoded, Base64.NO_WRAP)
+            val ivLen = combined[0].toInt() and 0xff
+            val iv = combined.copyOfRange(1, 1 + ivLen)
+            val ct = combined.copyOfRange(1 + ivLen, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    private fun loadPrivHex(): String {
+        val enc = prefs.getString(KEY_PRIV_ENC, "").orEmpty()
+        if (enc.isNotEmpty()) {
+            openSecret(enc)?.trim()?.let { if (it.length == 64) return it }
+        }
+        // Migrate legacy plaintext key if present.
+        val legacy = prefs.getString(KEY_PRIV_HEX, "").orEmpty().trim()
+        if (legacy.length == 64) {
+            savePrivHex(legacy)
+            return legacy
+        }
+        return ""
+    }
+
+    private fun savePrivHex(privHex: String) {
+        val sealed = sealSecret(privHex.trim())
+        prefs.edit().putString(KEY_PRIV_ENC, sealed).remove(KEY_PRIV_HEX).apply()
+    }
+
+    private fun saveRpcToken(token: String) {
+        if (token.isBlank()) {
+            prefs.edit().remove(KEY_RPC_TOKEN_ENC).remove(KEY_RPC_TOKEN).apply()
+            return
+        }
+        prefs.edit().putString(KEY_RPC_TOKEN_ENC, sealSecret(token.trim())).remove(KEY_RPC_TOKEN).apply()
+    }
 
     var myPubKey: String = ""
         private set
@@ -98,10 +181,10 @@ class MessengerRepository(private val ctx: Context) {
     }
 
     fun ensureStarted(): MessengerStatus {
-        var priv = prefs.getString(KEY_PRIV_HEX, "").orEmpty().trim()
+        var priv = loadPrivHex()
         if (priv.length != 64) {
             priv = Mobile.messengerGenerateIdentityHex()
-            prefs.edit().putString(KEY_PRIV_HEX, priv).apply()
+            savePrivHex(priv)
         }
         val stRaw = Mobile.messengerStatusJSON()
         val st = parseStatus(stRaw)
@@ -117,16 +200,34 @@ class MessengerRepository(private val ctx: Context) {
     fun restartWithIdentity(privHex: String): MessengerStatus {
         val clean = privHex.trim()
         require(clean.length == 64) { "Invalid messenger private key" }
-        prefs.edit().putString(KEY_PRIV_HEX, clean).apply()
+        savePrivHex(clean)
         val started = parseStatus(Mobile.messengerStart(dbPath(), clean, "/ip4/0.0.0.0/tcp/0"))
         myPubKey = started.pubKey
         return started
     }
 
     /**
-     * Applies callback parameters from `rosaria-chat://linked?...` sent by RosariaConnect Wallet.
+     * Validates that an incoming `rosaria-chat://linked` callback carries the single-use
+     * state nonce generated by an explicit user tap on "Link Rosaria Wallet".
+     */
+    fun verifyLinkState(uri: Uri): Boolean {
+        val got = uri.getQueryParameter("state").orEmpty().trim()
+        val want = prefs.getString(KEY_LINK_STATE, "").orEmpty()
+        val exp = prefs.getLong(KEY_LINK_EXP, 0L)
+        if (want.isEmpty() || got.isEmpty() || System.currentTimeMillis() > exp) {
+            return false
+        }
+        return want == got
+    }
+
+    /**
+     * Applies callback parameters from `rosaria-chat://linked?...` sent by RosariaConnect Wallet
+     * after verifying single-use state and receiving explicit user confirmation.
      */
     fun applyWalletLinkUri(uri: Uri): MessengerStatus {
+        require(verifyLinkState(uri)) { "Expired or invalid wallet link state — initiate linking from Settings" }
+        prefs.edit().remove(KEY_LINK_STATE).remove(KEY_LINK_EXP).apply()
+
         val priv = uri.getQueryParameter("messenger_priv").orEmpty().trim()
         val walletAddr = uri.getQueryParameter("wallet_address").orEmpty().trim()
         val rpc = uri.getQueryParameter("rpc").orEmpty().trim()
@@ -134,11 +235,11 @@ class MessengerRepository(private val ctx: Context) {
         val relay = uri.getQueryParameter("relay").orEmpty().trim()
         require(priv.length == 64) { "Missing derived messenger key in link callback" }
 
+        savePrivHex(priv)
+        saveRpcToken(token)
         prefs.edit()
-            .putString(KEY_PRIV_HEX, priv)
             .putString(KEY_WALLET_ADDR, walletAddr)
             .putString(KEY_RPC_URL, rpc)
-            .putString(KEY_RPC_TOKEN, token)
             .putBoolean(KEY_LINKED, true)
             .apply()
 
@@ -150,11 +251,24 @@ class MessengerRepository(private val ctx: Context) {
     }
 
     fun buildWalletLinkIntent(): Intent {
+        val raw = ByteArray(16)
+        SecureRandom().nextBytes(raw)
+        val state = raw.joinToString("") { "%02x".format(it) }
+        prefs.edit()
+            .putString(KEY_LINK_STATE, state)
+            .putLong(KEY_LINK_EXP, System.currentTimeMillis() + LINK_TTL_MS)
+            .apply()
+        val callback = Uri.Builder()
+            .scheme("rosaria-chat")
+            .authority("linked")
+            .appendQueryParameter("state", state)
+            .build()
+            .toString()
         val uri = Uri.Builder()
             .scheme("rosaria")
             .authority("messenger-link")
             .appendQueryParameter("name", "Rosaria Messenger")
-            .appendQueryParameter("callback", "rosaria-chat://linked")
+            .appendQueryParameter("callback", callback)
             .build()
         return Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }

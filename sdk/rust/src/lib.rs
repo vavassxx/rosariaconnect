@@ -35,6 +35,17 @@ impl Client {
     }
 
     pub fn call_raw(&self, method: &str, params_json: Option<&str>) -> Result<String, SdkError> {
+        if self.host_port.bytes().any(|b| b == b'\r' || b == b'\n' || b < 0x20) {
+            return Err(SdkError::Http("invalid host_port header characters".to_string()));
+        }
+        if let Some(t) = &self.auth_token {
+            if t.bytes().any(|b| b == b'\r' || b == b'\n' || b < 0x20) {
+                return Err(SdkError::Http("invalid auth_token header characters".to_string()));
+            }
+        }
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(SdkError::Rpc("invalid RPC method name".to_string()));
+        }
         let params = params_json.unwrap_or("null");
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{}","params":{}}}"#,
@@ -82,6 +93,9 @@ impl Client {
     }
 
     pub fn submit_transaction(&self, tx_hex: &str) -> Result<String, SdkError> {
+        if tx_hex.is_empty() || tx_hex.len() % 2 != 0 || !tx_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SdkError::Rpc("tx_hex must be valid even-length hex".to_string()));
+        }
         let params = format!(r#"{{"tx_hex":"{}"}}"#, tx_hex);
         self.call_raw("SubmitTransaction", Some(&params))
     }

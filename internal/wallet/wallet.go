@@ -291,10 +291,11 @@ func (w *Wallet) ExportBackup(passphrase string) ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct := gcm.Seal(nil, nonce, seedCopy[:], []byte(backupAAD))
+	aad := fmt.Sprintf("%s:v2:net=%d:t=%d:m=%d:p=%d", backupAAD, netID, backupKDFTime, backupKDFMemKiB, backupKDFThreads)
+	ct := gcm.Seal(nil, nonce, seedCopy[:], []byte(aad))
 
 	bk := EncryptedBackup{
-		Version:    1,
+		Version:    2,
 		NetworkID:  netID,
 		SaltHex:    hex.EncodeToString(salt[:]),
 		NonceHex:   hex.EncodeToString(nonce),
@@ -306,13 +307,27 @@ func (w *Wallet) ExportBackup(passphrase string) ([]byte, error) {
 	return json.Marshal(bk)
 }
 
+const (
+	minBackupKDFTime    uint32 = 1
+	maxBackupKDFTime    uint32 = 16
+	minBackupKDFMemKiB  uint32 = 8 * 1024
+	maxBackupKDFMemKiB  uint32 = 256 * 1024
+	minBackupKDFThreads uint8  = 1
+	maxBackupKDFThreads uint8  = 8
+)
+
 // RestoreBackup decrypts an EncryptedBackup and reconstructs the Wallet.
 func RestoreBackup(backupJSON []byte, passphrase string) (*Wallet, error) {
 	if len(passphrase) == 0 {
 		return nil, ErrInvalidPassphrase
 	}
 	var bk EncryptedBackup
-	if err := json.Unmarshal(backupJSON, &bk); err != nil || bk.Version != 1 {
+	if err := json.Unmarshal(backupJSON, &bk); err != nil || (bk.Version != 1 && bk.Version != 2) {
+		return nil, ErrInvalidPassphrase
+	}
+	if bk.KDFTime < minBackupKDFTime || bk.KDFTime > maxBackupKDFTime ||
+		bk.KDFMemKiB < minBackupKDFMemKiB || bk.KDFMemKiB > maxBackupKDFMemKiB ||
+		bk.KDFThreads < minBackupKDFThreads || bk.KDFThreads > maxBackupKDFThreads {
 		return nil, ErrInvalidPassphrase
 	}
 	salt, err1 := hex.DecodeString(bk.SaltHex)
@@ -333,7 +348,11 @@ func RestoreBackup(backupJSON []byte, passphrase string) (*Wallet, error) {
 	if len(nonce) != gcm.NonceSize() {
 		return nil, ErrInvalidPassphrase
 	}
-	plain, err := gcm.Open(nil, nonce, ct, []byte(backupAAD))
+	aad := backupAAD
+	if bk.Version == 2 {
+		aad = fmt.Sprintf("%s:v2:net=%d:t=%d:m=%d:p=%d", backupAAD, bk.NetworkID, bk.KDFTime, bk.KDFMemKiB, bk.KDFThreads)
+	}
+	plain, err := gcm.Open(nil, nonce, ct, []byte(aad))
 	if err != nil || len(plain) != 32 {
 		return nil, ErrInvalidPassphrase
 	}

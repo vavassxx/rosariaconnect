@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -189,10 +190,14 @@ func DiscoverAll(ctx context.Context, networkID uint32, providers ...Provider) [
 func normalizeEndpointWithSource(ep NodeEndpoint, src net.Addr) NodeEndpoint {
 	udpAddr, ok := src.(*net.UDPAddr)
 	if !ok || udpAddr == nil {
+		ep.RPCURL = ""
+		ep.RelayAddr = ""
 		return ep
 	}
 	v4 := udpAddr.IP.To4()
 	if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() {
+		ep.RPCURL = ""
+		ep.RelayAddr = ""
 		return ep
 	}
 	srcIP := v4.String()
@@ -200,12 +205,32 @@ func normalizeEndpointWithSource(ep NodeEndpoint, src net.Addr) NodeEndpoint {
 		rest := strings.TrimPrefix(ep.P2PAddr, "/ip4/")
 		if _, tail, ok := strings.Cut(rest, "/"); ok {
 			ep.P2PAddr = "/ip4/" + srcIP + "/" + tail
+		} else {
+			ep.P2PAddr = ""
+		}
+	} else {
+		ep.P2PAddr = ""
+	}
+	if ep.RelayAddr != "" {
+		if strings.HasPrefix(ep.RelayAddr, "/ip4/") {
+			rest := strings.TrimPrefix(ep.RelayAddr, "/ip4/")
+			if _, tail, ok := strings.Cut(rest, "/"); ok {
+				ep.RelayAddr = "/ip4/" + srcIP + "/" + tail
+			} else {
+				ep.RelayAddr = ""
+			}
+		} else {
+			ep.RelayAddr = ""
 		}
 	}
-	if strings.HasPrefix(ep.RPCURL, "http://") {
-		hostPort := strings.TrimPrefix(ep.RPCURL, "http://")
-		if _, port, err := net.SplitHostPort(hostPort); err == nil && port != "" {
-			ep.RPCURL = "http://" + srcIP + ":" + port
+	if ep.RPCURL != "" {
+		u, err := url.Parse(ep.RPCURL)
+		if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			ep.RPCURL = ""
+		} else if p, err := strconv.Atoi(u.Port()); err != nil || p < 1 || p > 65535 {
+			ep.RPCURL = ""
+		} else {
+			ep.RPCURL = "http://" + srcIP + ":" + strconv.Itoa(p)
 		}
 	}
 	return ep

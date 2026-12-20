@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/vavassxx/rosariaconnect/internal/daa"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
@@ -95,6 +96,9 @@ func (c *Client) ApplyHeader(h types.BlockHeader) error {
 		p := *c.daaParams
 		if h.Timestamp < prev.Timestamp {
 			return fmt.Errorf("%w: timestamp %d < %d", ErrInvalidHeader, h.Timestamp, prev.Timestamp)
+		}
+		if h.Timestamp > uint64(time.Now().Unix())+2*3600 {
+			return fmt.Errorf("%w: timestamp %d too far in the future", ErrInvalidHeader, h.Timestamp)
 		}
 		wantBits := prev.Bits
 		if daa.IsAdjustmentHeight(h.Height, p.Window) {

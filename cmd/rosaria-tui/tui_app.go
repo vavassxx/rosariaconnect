@@ -612,8 +612,14 @@ func (a *tuiApp) activateNetwork() {
 		}
 		a.in.lastDiscRes = fmt.Sprintf("Found %d node(s): %s", len(nodes), nodes[0].RPCURL)
 		if nodes[0].RPCURL != "" {
+			changed := nodes[0].RPCURL != a.in.rpcURL
 			a.in.rpcURL = nodes[0].RPCURL
-			_ = CallDaemon(a.sockPath, "set_config", map[string]any{"rpc_url": nodes[0].RPCURL}, &a.status)
+			cfg := map[string]any{"rpc_url": nodes[0].RPCURL}
+			if changed {
+				a.in.rpcToken = ""
+				cfg["rpc_token"] = ""
+			}
+			_ = CallDaemon(a.sockPath, "set_config", cfg, &a.status)
 		}
 		a.setFlash(a.in.lastDiscRes, false)
 	}

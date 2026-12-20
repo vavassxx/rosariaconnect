@@ -249,6 +249,9 @@ func (n *Node) FetchFromRelay(ctx context.Context, relayMaddr string) (int, erro
 	}
 	added := 0
 	for _, env := range envs {
+		if env.RecipientPub != n.idPub {
+			continue
+		}
 		if n.acceptEnvelope(env) {
 			added++
 		}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -383,7 +384,112 @@ func (s *wallServer) handleSwapPools(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *wallServer) isAdminRequest(r *http.Request) bool {
+	if s.adminToken == "" {
+		return false
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Admin-Token"))
+	if tok == "" {
+		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+			tok = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.adminToken)) == 1
+}
+
+// verifyPaymentTx confirms that a payment transaction actually pays >= minAmount of expectedAssetHex
+// (empty for native RSRIA) to s.tipPubKey, backed either by a valid signed tx_hex accepted by the
+// Core API node or by a confirmed UTXO + Merkle proof on the node.
+func (s *wallServer) verifyPaymentTx(
+	ctx context.Context,
+	txid, txHex, expectedAssetHex string,
+	minAmount uint64,
+	requireConfirmed bool,
+) (string, uint64, string, error) {
+	txid = strings.ToLower(strings.TrimSpace(txid))
+	expectedAssetHex = strings.ToLower(strings.TrimSpace(expectedAssetHex))
+	tipPub, err := crypto.ParsePubKeyHex(s.tipPubKey)
+	if err != nil {
+		return "", 0, "", errors.New("server tip pubkey invalid")
+	}
+	var wantAsset types.Hash
+	if expectedAssetHex != "" {
+		aid, err := wallet.ParseAssetIDHex(expectedAssetHex)
+		if err != nil {
+			return "", 0, "", errors.New("invalid expected asset id")
+		}
+		wantAsset = aid
+	}
+
+	if strings.TrimSpace(txHex) != "" {
+		raw, err := hex.DecodeString(strings.TrimSpace(txHex))
+		if err != nil {
+			return "", 0, "", errors.New("invalid tx_hex encoding")
+		}
+		var tx types.Tx
+		if err := tx.UnmarshalCanonical(raw); err != nil {
+			return "", 0, "", fmt.Errorf("invalid canonical transaction: %w", err)
+		}
+		actualID := tx.TxID()
+		actualHex := hex.EncodeToString(actualID[:])
+		if txid != "" && txid != actualHex {
+			return "", 0, "", errors.New("txid does not match tx_hex")
+		}
+		txid = actualHex
+
+		var paid uint64
+		for _, out := range tx.Outputs {
+			if len(out.RecipientPubKey) == crypto.PubKeySize &&
+				string(out.RecipientPubKey) == string(tipPub[:]) &&
+				out.AssetID == wantAsset {
+				if paid+out.Value < paid {
+					return "", 0, "", errors.New("output sum overflow")
+				}
+				paid += out.Value
+			}
+		}
+		if paid < minAmount {
+			return "", 0, "", fmt.Errorf("tx pays %d to house, need at least %d", paid, minAmount)
+		}
+		if !requireConfirmed {
+			if subID, err := s.client.SubmitTransaction(ctx, strings.TrimSpace(txHex)); err == nil && subID != "" {
+				return strings.ToLower(subID), 0, "", nil
+			}
+			// Fallback: tx may already be confirmed on chain.
+		}
+	}
+
+	if len(txid) != 64 {
+		return "", 0, "", errors.New("txid must be 64-char hex")
+	}
+	if _, err := hex.DecodeString(txid); err != nil {
+		return "", 0, "", errors.New("invalid txid hex")
+	}
+	proof, err := s.client.GetTxProof(ctx, txid)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("tx not confirmed on node: %w", err)
+	}
+	utxos, err := s.client.GetUTXO(ctx, s.tipPubKey)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("failed to inspect house UTXOs: %w", err)
+	}
+	var confirmedPaid uint64
+	for _, u := range utxos {
+		if strings.EqualFold(u.TxID, txid) && strings.EqualFold(u.AssetID, expectedAssetHex) {
+			confirmedPaid += u.Value
+		}
+	}
+	if confirmedPaid < minAmount {
+		return "", 0, "", fmt.Errorf("confirmed tx %s pays %d to house, need at least %d", txid[:12], confirmedPaid, minAmount)
+	}
+	return txid, proof.BlockHeight, proof.BlockHash, nil
+}
+
 func (s *wallServer) handleSwapUpsertPool(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdminRequest(r) {
+		writeErr(w, http.StatusUnauthorized, "admin token required to manage swap pools")
+		return
+	}
 	var req struct {
 		AssetID      string `json:"asset_id"`
 		ReserveRSRIA string `json:"reserve_rsria"`
@@ -616,20 +722,38 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	txid := strings.TrimSpace(req.TxID)
-	if req.TxHex != "" {
-		cctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		if subID, err := s.client.SubmitTransaction(cctx, req.TxHex); err == nil && subID != "" {
-			txid = subID
-		}
-		cancel()
-	}
-	if len(txid) != 64 {
-		writeErr(w, http.StatusBadRequest, "txid must be 64-char hex")
-		return
-	}
 
 	s.mu.Lock()
 	order, ok := s.pendingSwaps[swapID]
+	if !ok || time.Now().After(order.ExpiresAt) {
+		s.mu.Unlock()
+		writeErr(w, http.StatusNotFound, "swap session expired")
+		return
+	}
+	if order.Done {
+		resp := *order
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "order": resp})
+		return
+	}
+	expectedAsset := ""
+	if order.Direction == "rna_to_rsria" {
+		expectedAsset = order.AssetID
+	}
+	minIn := order.AmountIn
+	s.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	verifiedTxID, _, _, err := s.verifyPaymentTx(cctx, txid, req.TxHex, expectedAsset, minIn, false)
+	cancel()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unverified swap payment: %v", err))
+		return
+	}
+	txid = verifiedTxID
+
+	s.mu.Lock()
+	order, ok = s.pendingSwaps[swapID]
 	if !ok || time.Now().After(order.ExpiresAt) {
 		s.mu.Unlock()
 		writeErr(w, http.StatusNotFound, "swap session expired")

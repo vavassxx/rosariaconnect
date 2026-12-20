@@ -2,6 +2,8 @@ package messenger
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -110,5 +112,54 @@ func TestMessengerServiceChatsGroupsAttachmentsAndPersistence(t *testing.T) {
 	reChats, _ := alice2.Store().ListChats()
 	if len(reChats) != 2 {
 		t.Fatalf("expected 2 persisted chats after reopen, got %d", len(reChats))
+	}
+
+	// 4. Verify DecryptEnvelope rejects recipient mismatch (key confusion defense).
+	bobPub := crypto.PubKeyCompressed(bobPriv)
+	env, err := EncryptEnvelope(alicePriv, bobPub, MsgKindText, [32]byte{}, []byte("for bob only"), time.Hour)
+	if err != nil {
+		t.Fatalf("EncryptEnvelope: %v", err)
+	}
+	if _, _, _, _, err := DecryptEnvelope(carolPriv, env); err == nil {
+		t.Fatalf("expected DecryptEnvelope to reject wrong recipient")
+	}
+
+	// 5. Verify an outsider cannot hijack an existing group's member roster.
+	malloryPriv, _, _ := crypto.GenerateKey()
+	mallory, err := NewService(ctx, ServiceConfig{
+		DBPath:   filepath.Join(t.TempDir(), "mallory.db"),
+		Identity: malloryPriv,
+	})
+	if err != nil {
+		t.Fatalf("mallory service: %v", err)
+	}
+	defer mallory.Close()
+	_ = mallory.Store().AddRelay(relayAddr, "local", true)
+
+	var gid [32]byte
+	rawGid, _ := hex.DecodeString(grp.GroupID)
+	copy(gid[:], rawGid)
+	hijackBody, _ := json.Marshal(groupWirePayload{
+		Title:   "Hijacked Group",
+		Members: []string{carol.PubKey(), mallory.PubKey()},
+		Text:    "pwned",
+	})
+	carolPub := crypto.PubKeyCompressed(carolPriv)
+	hijackEnv, err := EncryptEnvelope(malloryPriv, carolPub, MsgKindGroup, gid, hijackBody, time.Hour)
+	if err != nil {
+		t.Fatalf("EncryptEnvelope hijack: %v", err)
+	}
+	if err := mallory.node.SendEnvelope(ctx, relayAddr, hijackEnv); err != nil {
+		t.Fatalf("SendEnvelope hijack: %v", err)
+	}
+	_, _ = carol.SyncRelays(ctx)
+	carolGrp, ok, _ := carol.Store().GetChat(grp.ChatID)
+	if !ok || carolGrp.Title != "Rosaria Core" {
+		t.Fatalf("group title was overwritten by outsider: %+v", carolGrp)
+	}
+	for _, mem := range carolGrp.Members {
+		if mem == mallory.PubKey() {
+			t.Fatalf("outsider mallory injected into group roster: %+v", carolGrp.Members)
+		}
 	}
 }

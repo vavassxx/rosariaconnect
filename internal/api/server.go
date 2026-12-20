@@ -137,6 +137,12 @@ func (s *Server) Start() error {
 		sockPath := strings.TrimPrefix(s.cfg.ListenAddr, "unix://")
 		_ = os.Remove(sockPath)
 		ln, err = net.Listen("unix", sockPath)
+		if err == nil {
+			if chmodErr := os.Chmod(sockPath, 0o600); chmodErr != nil {
+				_ = ln.Close()
+				return chmodErr
+			}
+		}
 	} else {
 		ln, err = net.Listen("tcp", s.cfg.ListenAddr)
 	}
@@ -266,6 +272,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
 		return
 	}
 	var req RPCRequest
