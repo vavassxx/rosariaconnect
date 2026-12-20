@@ -87,23 +87,67 @@ func (n *Node) startLANDiscovery() {
 	n.startLANBroadcaster()
 }
 
-func (n *Node) startLANBroadcaster() {
-	bcastAddr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("255.255.255.255:%d", lanDiscoveryPort))
-	if err != nil {
-		return
+func lanBroadcastTargets(port int) []*net.UDPAddr {
+	seen := make(map[string]struct{})
+	var targets []*net.UDPAddr
+	add := func(ip net.IP) {
+		v4 := ip.To4()
+		if v4 == nil {
+			return
+		}
+		s := v4.String()
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		targets = append(targets, &net.UDPAddr{IP: v4, Port: port})
 	}
-	conn, err := net.DialUDP("udp4", nil, bcastAddr)
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagBroadcast == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				v4 := ipNet.IP.To4()
+				if v4 == nil || !v4.IsPrivate() || len(ipNet.Mask) != 4 {
+					continue
+				}
+				bcast := net.IPv4(
+					v4[0]|^ipNet.Mask[0],
+					v4[1]|^ipNet.Mask[1],
+					v4[2]|^ipNet.Mask[2],
+					v4[3]|^ipNet.Mask[3],
+				)
+				add(bcast)
+			}
+		}
+	}
+	add(net.IPv4bcast)
+	return targets
+}
+
+func (n *Node) startLANBroadcaster() {
+	pc, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
 		return
 	}
 
 	go func() {
-		defer conn.Close()
+		defer pc.Close()
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 
 		sendBeacon := func() {
 			tipH, _ := n.store.Tip()
+			targets := lanBroadcastTargets(lanDiscoveryPort)
 			for _, a := range n.Addrs() {
 				ipStr, ok := privateIPv4FromMultiaddr(a)
 				if !ok {
@@ -118,7 +162,10 @@ func (n *Node) startLANBroadcaster() {
 				if n.cfg.AdvertiseRPCPort > 0 {
 					ep.RPCURL = fmt.Sprintf("http://%s:%d", ipStr, n.cfg.AdvertiseRPCPort)
 				}
-				_, _ = conn.Write([]byte(discovery.EncodeLANBeacon(ep)))
+				payload := []byte(discovery.EncodeLANBeacon(ep))
+				for _, dst := range targets {
+					_, _ = pc.WriteTo(payload, dst)
+				}
 			}
 		}
 

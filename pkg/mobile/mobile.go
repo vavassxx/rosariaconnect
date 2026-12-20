@@ -649,6 +649,39 @@ func RemoteNetworkInfoJSON(endpoint, token string) (string, error) {
 	return string(b), nil
 }
 
+// ResolveBootstrapFromRPC queries GetNetworkInfo on rpcURL and returns a comma-separated
+// list of non-loopback P2P multiaddrs advertised by that node (preferring the RPC host IP),
+// so a mobile embedded node automatically peers with the configured Core API node.
+func ResolveBootstrapFromRPC(rpcURL, rpcToken string) (string, error) {
+	rpcURL = strings.TrimSpace(rpcURL)
+	if rpcURL == "" {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	info, err := rosaria.NewClient(rpcURL, rpcToken).GetNetworkInfo(ctx)
+	if err != nil {
+		return "", err
+	}
+	rpcHost := ""
+	if u, err := url.Parse(rpcURL); err == nil {
+		rpcHost = u.Hostname()
+	}
+	var preferred, others []string
+	for _, a := range info.P2PAddrs {
+		if strings.Contains(a, "/ip4/127.") || strings.Contains(a, "/ip6/::1/") {
+			continue
+		}
+		if rpcHost != "" && strings.Contains(a, "/ip4/"+rpcHost+"/") {
+			preferred = append(preferred, a)
+		} else {
+			others = append(others, a)
+		}
+	}
+	all := append(preferred, others...)
+	return strings.Join(all, ","), nil
+}
+
 // RemoteSubmitTx submits a signed canonical transaction hex to a remote Core API node.
 func RemoteSubmitTx(endpoint, token, txHex string) (string, error) {
 	return rosaria.NewClient(endpoint, token).SubmitTransaction(context.Background(), txHex)

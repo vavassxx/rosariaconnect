@@ -22,14 +22,15 @@ type Client struct {
 
 // NetworkInfo represents the response from GetNetworkInfo.
 type NetworkInfo struct {
-	APIVersion    string `json:"api_version"`
-	SchemaVersion uint32 `json:"schema_version"`
-	NetworkID     uint32 `json:"network_id"`
-	TipHeight     uint64 `json:"tip_height"`
-	TipHash       string `json:"tip_hash"`
-	StateHash     string `json:"state_hash"`
-	UTXOCount     int    `json:"utxo_count"`
-	PeersCount    int    `json:"peers_count"`
+	APIVersion    string   `json:"api_version"`
+	SchemaVersion uint32   `json:"schema_version"`
+	NetworkID     uint32   `json:"network_id"`
+	TipHeight     uint64   `json:"tip_height"`
+	TipHash       string   `json:"tip_hash"`
+	StateHash     string   `json:"state_hash"`
+	UTXOCount     int      `json:"utxo_count"`
+	PeersCount    int      `json:"peers_count"`
+	P2PAddrs      []string `json:"p2p_addrs,omitempty"`
 }
 
 // UTXO represents an unspent output returned by GetUTXO.

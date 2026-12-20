@@ -322,6 +322,13 @@ class WalletRepository(private val ctx: Context) {
     fun remoteNetworkInfo(): JSONObject {
         if (rpcUrl.isBlank()) error("RPC endpoint is empty")
         val json = JSONObject(Mobile.remoteNetworkInfoJSON(rpcUrl, rpcToken))
+        if (nodeBootstrap.isBlank()) {
+            try {
+                val boot = Mobile.resolveBootstrapFromRPC(rpcUrl, rpcToken)
+                if (boot.isNotBlank()) nodeBootstrap = boot
+            } catch (_: Throwable) {
+            }
+        }
         addLog("Remote tip height=${json.optLong("tip_height")}")
         return json
     }
@@ -371,6 +378,8 @@ class WalletRepository(private val ctx: Context) {
             putExtra(NodeForegroundService.EXTRA_LISTEN_RPC, nodeListenRPC)
             putExtra(NodeForegroundService.EXTRA_RPC_TOKEN, nodeRPCToken)
             putExtra(NodeForegroundService.EXTRA_BOOTSTRAP, nodeBootstrap)
+            putExtra(NodeForegroundService.EXTRA_REMOTE_RPC_URL, rpcUrl)
+            putExtra(NodeForegroundService.EXTRA_REMOTE_RPC_TOKEN, rpcToken)
             putExtra(NodeForegroundService.EXTRA_ENABLE_LAN, nodeEnableLAN)
             putExtra(NodeForegroundService.EXTRA_ENABLE_NAT, nodeEnableNAT)
             putExtra(NodeForegroundService.EXTRA_PRUNE_KEEP, nodePruneKeep)

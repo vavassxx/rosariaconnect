@@ -285,6 +285,9 @@ final class WalletRepository: ObservableObject {
 
     func remoteNodeInfo() throws -> String {
         let resStr = try callGo { MobileRemoteNetworkInfoJSON(rpcUrl, rpcToken, $0) }
+        if nodeBootstrap.isEmpty, let boot = try? callGo({ MobileResolveBootstrapFromRPC(rpcUrl, rpcToken, $0) }), !boot.isEmpty {
+            DispatchQueue.main.async { self.nodeBootstrap = boot }
+        }
         let dict = (try? JSONSerialization.jsonObject(with: Data(resStr.utf8)) as? [String: Any]) ?? [:]
         return "Network ID: \(dict["network_id"] ?? 0)\nTip Height: \(dict["tip_height"] ?? 0)\nAPI Version: \(dict["api_version"] ?? "")"
     }
@@ -294,6 +297,13 @@ final class WalletRepository: ObservableObject {
         let backup = try Data(contentsOf: walletFile)
         let p2p = nodeListenP2P.isEmpty ? "/ip4/0.0.0.0/tcp/19777" : nodeListenP2P
         let relay = nodeListenRelay.isEmpty ? "/ip4/0.0.0.0/tcp/19888" : nodeListenRelay
+        var effectiveBootstrap = nodeBootstrap
+        if effectiveBootstrap.isEmpty && !rpcUrl.isEmpty,
+           let boot = try? callGo({ MobileResolveBootstrapFromRPC(rpcUrl, rpcToken, $0) }),
+           !boot.isEmpty {
+            effectiveBootstrap = boot
+            DispatchQueue.main.async { self.nodeBootstrap = boot }
+        }
         let resStr = try callGo {
             MobileStartNodeAndRelay(
                 backup,
@@ -303,7 +313,7 @@ final class WalletRepository: ObservableObject {
                 relay,
                 nodeListenRPC,
                 nodeRPCToken,
-                nodeBootstrap,
+                effectiveBootstrap,
                 nodeEnableLAN,
                 nodeEnableNAT,
                 nodePruneKeep,

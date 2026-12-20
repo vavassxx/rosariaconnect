@@ -32,6 +32,8 @@ class NodeForegroundService : Service() {
         const val EXTRA_LISTEN_RPC = "listen_rpc"
         const val EXTRA_RPC_TOKEN = "rpc_token"
         const val EXTRA_BOOTSTRAP = "bootstrap"
+        const val EXTRA_REMOTE_RPC_URL = "remote_rpc_url"
+        const val EXTRA_REMOTE_RPC_TOKEN = "remote_rpc_token"
         const val EXTRA_ENABLE_LAN = "enable_lan"
         const val EXTRA_ENABLE_NAT = "enable_nat"
         const val EXTRA_PRUNE_KEEP = "prune_keep"
@@ -106,6 +108,8 @@ class NodeForegroundService : Service() {
         val listenRPC = intent?.getStringExtra(EXTRA_LISTEN_RPC).orEmpty()
         val rpcToken = intent?.getStringExtra(EXTRA_RPC_TOKEN).orEmpty()
         val bootstrap = intent?.getStringExtra(EXTRA_BOOTSTRAP).orEmpty()
+        val remoteRpcUrl = intent?.getStringExtra(EXTRA_REMOTE_RPC_URL).orEmpty()
+        val remoteRpcToken = intent?.getStringExtra(EXTRA_REMOTE_RPC_TOKEN).orEmpty()
         val enableLAN = intent?.getBooleanExtra(EXTRA_ENABLE_LAN, true) ?: true
         val enableNAT = intent?.getBooleanExtra(EXTRA_ENABLE_NAT, true) ?: true
         val pruneKeep = intent?.getLongExtra(EXTRA_PRUNE_KEEP, 0L) ?: 0L
@@ -113,6 +117,13 @@ class NodeForegroundService : Service() {
         if (backup != null && pass != null && db != null) {
             executor.execute {
                 try {
+                    var effectiveBootstrap = bootstrap
+                    if (effectiveBootstrap.isBlank() && remoteRpcUrl.isNotBlank()) {
+                        try {
+                            effectiveBootstrap = Mobile.resolveBootstrapFromRPC(remoteRpcUrl, remoteRpcToken)
+                        } catch (_: Throwable) {
+                        }
+                    }
                     Mobile.startNodeAndRelay(
                         backup,
                         pass,
@@ -121,7 +132,7 @@ class NodeForegroundService : Service() {
                         listenRelay,
                         listenRPC,
                         rpcToken,
-                        bootstrap,
+                        effectiveBootstrap,
                         enableLAN,
                         enableNAT,
                         pruneKeep

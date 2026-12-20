@@ -297,8 +297,10 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 		h, hash := s.store.Tip()
 		state := s.store.StateHash()
 		peers := 0
+		var p2pAddrs []string
 		if s.node != nil {
 			peers = s.node.Metrics().PeersCount
+			p2pAddrs = s.node.Addrs()
 		}
 		return map[string]any{
 			"api_version":    APIVersion,
@@ -309,6 +311,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 			"state_hash":     hex.EncodeToString(state[:]),
 			"utxo_count":     s.store.UTXOCount(),
 			"peers_count":    peers,
+			"p2p_addrs":      p2pAddrs,
 		}, nil
 
 	case "GetBlock", "GetBlockHeader":
