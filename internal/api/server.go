@@ -529,7 +529,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 		var headers []string
 		for i := uint32(0); i < p.Limit; i++ {
 			h := p.FromHeight + uint64(i)
-			if h > tipH {
+			if h < p.FromHeight || h > tipH {
 				break
 			}
 			blk, err := s.store.GetBlockByHeight(h)

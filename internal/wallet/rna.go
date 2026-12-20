@@ -218,15 +218,20 @@ func (w *Wallet) CreateAsset(
 	var dummySig [crypto.SignatureSize]byte
 	estFee := manualFee
 	if estFee == 0 {
-		estFee = ledger.AssetCreateMinRegFee + 500*feePerWeight
+		estFee = ledger.AssetCreateMinRegFee
 	}
 
 	var chosenInputs []types.TxInput
 	var chosenPrivs []*secp256k1.PrivateKey
 	var chosenOutputs []types.TxOutput
 	var quote FeeQuote
+	converged := false
 
-	for iter := 0; iter < 6; iter++ {
+	maxIter := len(candidates) + 4
+	if maxIter < 8 {
+		maxIter = 8
+	}
+	for iter := 0; iter < maxIter; iter++ {
 		var inputs []types.TxInput
 		var privs []*secp256k1.PrivateKey
 		var collected uint64
@@ -271,8 +276,11 @@ func (w *Wallet) CreateAsset(
 			Payload:   payload,
 		}
 		txW := weight.TxWeight(&tx)
-		_, relayMin := bits.Mul64(minFeePerWeight, txW)
-		_, relayRec := bits.Mul64(feePerWeight, txW)
+		minHi, relayMin := bits.Mul64(minFeePerWeight, txW)
+		recHi, relayRec := bits.Mul64(feePerWeight, txW)
+		if minHi > 0 || recHi > 0 {
+			return types.Tx{}, types.Hash{}, FeeQuote{}, errors.New("wallet: asset relay fee overflow")
+		}
 		minTotal, ov1 := bits.Add64(ledger.AssetCreateMinRegFee, relayMin, 0)
 		recTotal, ov2 := bits.Add64(ledger.AssetCreateMinRegFee, relayRec, 0)
 		if ov1 != 0 || ov2 != 0 {
@@ -295,13 +303,18 @@ func (w *Wallet) CreateAsset(
 				return types.Tx{}, types.Hash{}, quote, fmt.Errorf("wallet: asset creation fee %d below minimum %d", manualFee, minTotal)
 			}
 			chosenInputs, chosenPrivs, chosenOutputs = inputs, privs, outputs
+			converged = true
 			break
 		}
 		if estFee >= recTotal {
 			chosenInputs, chosenPrivs, chosenOutputs = inputs, privs, outputs
+			converged = true
 			break
 		}
 		estFee = recTotal
+	}
+	if !converged {
+		return types.Tx{}, types.Hash{}, quote, errors.New("wallet: asset creation fee estimation failed to converge")
 	}
 
 	tx := types.Tx{
@@ -391,16 +404,18 @@ func (w *Wallet) CreateAssetTransfer(
 	}
 
 	estFee := manualFee
-	if estFee == 0 {
-		estFee = 500 * feePerWeight
-	}
 
 	var finalInputs []types.TxInput
 	var finalPrivs []*secp256k1.PrivateKey
 	var finalOutputs []types.TxOutput
 	var quote FeeQuote
+	converged := false
 
-	for iter := 0; iter < 6; iter++ {
+	maxIter := len(nativeUTXOs) + 4
+	if maxIter < 8 {
+		maxIter = 8
+	}
+	for iter := 0; iter < maxIter; iter++ {
 		var rsriaInputs []types.TxInput
 		var rsriaPrivs []*secp256k1.PrivateKey
 		var rsriaCollected uint64
@@ -461,11 +476,23 @@ func (w *Wallet) CreateAssetTransfer(
 			MinFeePerWeight: minFeePerWeight,
 			FeePerWeight:    feePerWeight,
 		}
-		if manualFee > 0 || estFee >= recFee {
+		if manualFee > 0 {
+			if manualFee < minFee {
+				return types.Tx{}, quote, fmt.Errorf("wallet: manual fee %d below minimum %d", manualFee, minFee)
+			}
 			finalInputs, finalPrivs, finalOutputs = inputs, privs, outputs
+			converged = true
+			break
+		}
+		if estFee >= recFee {
+			finalInputs, finalPrivs, finalOutputs = inputs, privs, outputs
+			converged = true
 			break
 		}
 		estFee = recFee
+	}
+	if !converged {
+		return types.Tx{}, quote, errors.New("wallet: asset transfer fee estimation failed to converge")
 	}
 
 	tx := types.Tx{

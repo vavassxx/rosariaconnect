@@ -196,6 +196,12 @@ func (u *UTXOSet) validateAssetConservation(
 		}
 		return fmt.Errorf("%w: unbacked output for asset %x", ErrInvalidAsset, id[:4])
 	}
+	if mintedAmount > 0 {
+		wantOut, err := safeAdd(inByAsset[mintedAsset], mintedAmount)
+		if err != nil || outByAsset[mintedAsset] != wantOut {
+			return fmt.Errorf("%w: minted asset %x output %d != expected %d", ErrInvalidAsset, mintedAsset[:4], outByAsset[mintedAsset], wantOut)
+		}
+	}
 	return nil
 }
 

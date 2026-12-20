@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/url"
@@ -242,16 +244,16 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 	var selected []types.Tx
 	var totalFees uint64
 	if pool != nil {
-		for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
-			if f, _, vErr := st.ValidateTx(&cand); vErr == nil {
-				selected = append(selected, cand)
-				totalFees += f
-			}
-		}
+		selected, totalFees = st.FilterBlockTxs(pool.SelectForBlock(weight.MinBlockWeight))
 	}
 
 	minerPub := w.PrimaryAddress()
 	subsidy := economics.BlockSubsidy(netID, nextH)
+	cbValue, ov := bits.Add64(subsidy, totalFees, 0)
+	if ov != 0 {
+		cbValue = subsidy
+		selected = nil
+	}
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextH)
 	cb := types.Tx{
@@ -259,7 +261,7 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 		NetworkID: netID,
 		Type:      types.TxTypeCoinbase,
 		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-		Outputs:   []types.TxOutput{{Value: subsidy + totalFees, RecipientPubKey: minerPub[:]}},
+		Outputs:   []types.TxOutput{{Value: cbValue, RecipientPubKey: minerPub[:]}},
 	}
 
 	txs := append([]types.Tx{cb}, selected...)
@@ -505,12 +507,12 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 			var selected []types.Tx
 			var totalFees uint64
 			if pool != nil {
-				for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
-					if f, _, err := st.ValidateTx(&cand); err == nil {
-						selected = append(selected, cand)
-						totalFees += f
-					}
-				}
+				selected, totalFees = st.FilterBlockTxs(pool.SelectForBlock(weight.MinBlockWeight))
+			}
+			cbValue, ov := bits.Add64(subsidy, totalFees, 0)
+			if ov != 0 {
+				cbValue = subsidy
+				selected = nil
 			}
 			var hbuf [8]byte
 			binary.LittleEndian.PutUint64(hbuf[:], nextH)
@@ -519,7 +521,7 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 				NetworkID: netID,
 				Type:      types.TxTypeCoinbase,
 				Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-				Outputs:   []types.TxOutput{{Value: subsidy + totalFees, RecipientPubKey: minerPub[:]}},
+				Outputs:   []types.TxOutput{{Value: cbValue, RecipientPubKey: minerPub[:]}},
 			}
 			txs := append([]types.Tx{cb}, selected...)
 			txids := make([]types.Hash, len(txs))
@@ -695,6 +697,9 @@ func RemoteEstimateFee(endpoint, token string, targetWeight int64) (int64, error
 	fee, err := rosaria.NewClient(endpoint, token).EstimateFee(context.Background(), uint64(targetWeight))
 	if err != nil {
 		return 0, err
+	}
+	if fee > math.MaxInt64 {
+		return 0, errors.New("mobile: estimated fee exceeds int64 range")
 	}
 	return int64(fee), nil
 }

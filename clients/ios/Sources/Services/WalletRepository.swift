@@ -535,25 +535,17 @@ final class WalletRepository: ObservableObject {
             return "Challenge signed & copied"
 
         case "pay":
-            let amtDec = Decimal(string: link.amount.trimmingCharacters(in: .whitespaces)) ?? 0
             // 0 delegates exact weight-based network fee calculation to Go wallet core.
             let fee: Int64 = overrideFee > 0 ? overrideFee : (link.fee > 0 ? link.fee : 0)
             let txHex: String
             if !link.assetId.isEmpty {
                 let tok = try fetchAndTrackToken(link.assetId)
-                let scale = pow(Decimal(10), max(0, min(12, tok.decimals)))
-                let units = NSDecimalNumber(decimal: amtDec * scale).int64Value
-                guard units > 0 else {
-                    throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Token amount must be > 0"])
-                }
+                let units = try Theme.parseDecimalUnits(link.amount, decimals: tok.decimals)
                 txHex = try callGo {
                     MobileCreateAssetTransferHex(backup, pass, link.assetId, link.to, units, fee, rpcUrl, rpcToken, chainDbFile().path, $0)
                 }
             } else {
-                let units = NSDecimalNumber(decimal: amtDec * Decimal(1_000_000_000_000)).int64Value
-                guard units > 0 else {
-                    throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Amount must be > 0"])
-                }
+                let units = try Theme.parseRsria(link.amount)
                 if !rpcUrl.isEmpty {
                     txHex = try callGo { MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }
                 } else {

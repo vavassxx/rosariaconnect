@@ -307,10 +307,34 @@ func TestReorgPreservesRNAUTXOAssetID(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Block 1: create RNA token with 1,000,000 units.
+	// Block 1: reject phantom RNA mint (InitialSupply > 0 with zero backing asset outputs).
 	genTxID := cb.TxID()
 	regFee := ledger.AssetCreateMinRegFee
 	assetID := types.ComputeAssetID(types.NetworkRegtest, types.CurrentSchemaVersion, pubA[:], 77)
+	phantomCreate := types.Tx{
+		Version:   types.CurrentSchemaVersion,
+		NetworkID: types.NetworkRegtest,
+		Type:      types.TxTypeAssetCreate,
+		Inputs:    []types.TxInput{{PrevOut: types.OutPoint{TxID: genTxID, Vout: 0}, PubKey: pubA[:]}},
+		Outputs: []types.TxOutput{
+			{Value: genBalance - regFee - 1000, RecipientPubKey: pubA[:]},
+		},
+		Payload: types.AssetCreatePayload{
+			Nonce:         77,
+			Name:          "Phantom",
+			Symbol:        "PHNT",
+			Decimals:      0,
+			InitialSupply: 1_000_000,
+			MaxSupply:     1_000_000,
+			CreatorPubKey: pubA[:],
+		}.MarshalCanonical(),
+	}
+	signTxInputs(t, &phantomCreate, privA)
+	if _, _, err := st.ValidateTx(&phantomCreate); err == nil {
+		t.Fatalf("expected phantom RNA create with zero asset outputs to be rejected")
+	}
+
+	// Valid Block 1: create RNA token with 1,000,000 units.
 	createTx := types.Tx{
 		Version:   types.CurrentSchemaVersion,
 		NetworkID: types.NetworkRegtest,

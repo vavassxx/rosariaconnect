@@ -25,6 +25,7 @@ import (
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
+	"github.com/vavassxx/rosariaconnect/internal/storage"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/weight"
 	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
@@ -377,6 +378,11 @@ func (w *Wallet) Sync(src ChainSource, pool *mempool.Pool) error {
 		} else {
 			for h, expectedHash := range w.scannedHashes {
 				blk, err := src.GetBlockByHeight(h)
+				if errors.Is(err, storage.ErrBlockPruned) {
+					// Historical pruned block is immutable; stop tracking its hash without triggering a reorg.
+					delete(w.scannedHashes, h)
+					continue
+				}
 				if err != nil || blk.Header.Hash() != expectedHash {
 					reorged = true
 					break
@@ -408,6 +414,9 @@ func (w *Wallet) Sync(src ChainSource, pool *mempool.Pool) error {
 	}
 	for h := startH; h <= tipH; h++ {
 		if err := w.scanBlockLocked(src, h); err != nil {
+			if errors.Is(err, storage.ErrBlockPruned) {
+				continue
+			}
 			return err
 		}
 	}
@@ -769,7 +778,11 @@ func (w *Wallet) estimateTxOutputsFee(txType types.TxType, baseOutputs []types.T
 	var estFee uint64
 	var lastQuote FeeQuote
 
-	for iter := 0; iter < 6; iter++ {
+	maxIter := len(candidates) + 4
+	if maxIter < 8 {
+		maxIter = 8
+	}
+	for iter := 0; iter < maxIter; iter++ {
 		needed, carry := bits.Add64(totalOut, estFee, 0)
 		if carry != 0 {
 			return FeeQuote{}, errors.New("wallet: amount + fee overflow")
@@ -835,7 +848,7 @@ func (w *Wallet) estimateTxOutputsFee(txType types.TxType, baseOutputs []types.T
 		}
 		estFee = recFee
 	}
-	return lastQuote, nil
+	return FeeQuote{}, errors.New("wallet: fee estimation failed to converge")
 }
 
 func (w *Wallet) createTxOutputs(txType types.TxType, baseOutputs []types.TxOutput, fee uint64, payload []byte) (types.Tx, error) {

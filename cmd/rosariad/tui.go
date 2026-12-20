@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -293,19 +294,19 @@ func (c *nodeController) MineOne() (uint64, int64, error) {
 	var selected []types.Tx
 	var totalFees uint64
 	if pool != nil {
-		for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
-			if fee, _, vErr := st.ValidateTx(&cand); vErr == nil {
-				selected = append(selected, cand)
-				totalFees += fee
-			}
-		}
+		selected, totalFees = st.FilterBlockTxs(pool.SelectForBlock(weight.MinBlockWeight))
 	}
 
 	subsidy := economics.BlockSubsidy(netID, nextH)
 	minerSub, nodeReward, relayReward := economics.SplitBlockSubsidy(subsidy, hasNode, hasRelay)
+	minerTotal, ov := bits.Add64(minerSub, totalFees, 0)
+	if ov != 0 {
+		minerTotal = minerSub
+		selected = nil
+	}
 	var hbuf [8]byte
 	binary.LittleEndian.PutUint64(hbuf[:], nextH)
-	outputs := []types.TxOutput{{Value: minerSub + totalFees, RecipientPubKey: minerPub[:]}}
+	outputs := []types.TxOutput{{Value: minerTotal, RecipientPubKey: minerPub[:]}}
 	if hasNode && nodeReward > 0 {
 		outputs = append(outputs, types.TxOutput{Value: nodeReward, RecipientPubKey: nodePub[:]})
 	}

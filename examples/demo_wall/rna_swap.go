@@ -777,7 +777,9 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Recompute exact output against current reserves.
+	// Recompute exact output against current reserves with overflow protection.
+	origResRSRIA := pool.ReserveRSRIA
+	origResAsset := pool.ReserveAsset
 	var actualOut uint64
 	if order.Direction == "rsria_to_rna" {
 		actualOut, _ = calcSwapOut(order.AmountIn, pool.ReserveRSRIA, pool.ReserveAsset, pool.FeeBps)
@@ -786,7 +788,13 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusConflict, "pool liquidity exhausted")
 			return
 		}
-		pool.ReserveRSRIA += order.AmountIn
+		newRSRIA, ov := bits.Add64(pool.ReserveRSRIA, order.AmountIn, 0)
+		if ov != 0 {
+			s.mu.Unlock()
+			writeErr(w, http.StatusConflict, "pool reserve overflow")
+			return
+		}
+		pool.ReserveRSRIA = newRSRIA
 		pool.ReserveAsset -= actualOut
 		order.FormattedOut = wallet.FormatAssetAmount(actualOut, pool.Decimals) + " " + pool.Symbol
 	} else {
@@ -796,7 +804,13 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusConflict, "pool liquidity exhausted")
 			return
 		}
-		pool.ReserveAsset += order.AmountIn
+		newAsset, ov := bits.Add64(pool.ReserveAsset, order.AmountIn, 0)
+		if ov != 0 {
+			s.mu.Unlock()
+			writeErr(w, http.StatusConflict, "pool reserve overflow")
+			return
+		}
+		pool.ReserveAsset = newAsset
 		pool.ReserveRSRIA -= actualOut
 		order.FormattedOut = wallet.FormatAssetAmount(actualOut, 12) + " RSRIA"
 	}
@@ -807,12 +821,24 @@ func (s *wallServer) handleSwapCallback(w http.ResponseWriter, r *http.Request) 
 	dir := order.Direction
 	assetID := order.AssetID
 	userPub := order.UserPub
+	hasHouse := s.housePriv != nil
 	s.mu.Unlock()
 
 	// Attempt live L1 settlement payout when --house-key-file is configured on this devnet host.
 	payoutTxID, payoutNote := s.executeHousePayout(r.Context(), dir, assetID, userPub, actualOut)
 
 	s.mu.Lock()
+	if hasHouse && payoutTxID == "" {
+		// Live payout failed: roll back pool reserves and order settlement so state stays consistent.
+		pool.ReserveRSRIA = origResRSRIA
+		pool.ReserveAsset = origResAsset
+		order.Done = false
+		order.InTxID = ""
+		delete(s.creditedTxIDs, txid)
+		s.mu.Unlock()
+		writeErr(w, http.StatusBadGateway, "live house payout failed: "+payoutNote)
+		return
+	}
 	order.PayoutTxID = payoutTxID
 	order.PayoutNote = payoutNote
 	s.recentSwaps = append([]swapOrder{*order}, s.recentSwaps...)
@@ -931,9 +957,14 @@ func buildKeyTransfer(
 		return types.Tx{}, fmt.Errorf("house key lacks RNA liquidity (have %d, need %d)", assetCollected, amount)
 	}
 
-	estFee := 500 * feeRate
+	var estFee uint64
 	var finalTx types.Tx
-	for iter := 0; iter < 5; iter++ {
+	converged := false
+	maxIter := len(nativeList) + 4
+	if maxIter < 8 {
+		maxIter = 8
+	}
+	for iter := 0; iter < maxIter; iter++ {
 		needRSRIA := estFee
 		if assetID == (types.Hash{}) {
 			sum, carry := bits.Add64(amount, estFee, 0)
@@ -956,7 +987,11 @@ func buildKeyTransfer(
 				PubKey:    senderPub[:],
 				Signature: dummySig[:],
 			})
-			nativeCollected += u.Value
+			sum, ov := bits.Add64(nativeCollected, u.Value, 0)
+			if ov != 0 {
+				return types.Tx{}, errors.New("house RSRIA balance overflow")
+			}
+			nativeCollected = sum
 			if nativeCollected >= needRSRIA {
 				break
 			}
@@ -987,12 +1022,19 @@ func buildKeyTransfer(
 			Inputs:    inputs,
 			Outputs:   outputs,
 		}
-		reqFee := weight.TxWeight(&cand) * feeRate
+		hi, reqFee := bits.Mul64(weight.TxWeight(&cand), feeRate)
+		if hi > 0 {
+			return types.Tx{}, errors.New("house payout fee overflow")
+		}
 		if estFee >= reqFee {
 			finalTx = cand
+			converged = true
 			break
 		}
 		estFee = reqFee
+	}
+	if !converged {
+		return types.Tx{}, errors.New("house payout fee estimation failed to converge")
 	}
 	for i := range finalTx.Inputs {
 		finalTx.Inputs[i].Signature = nil

@@ -190,16 +190,21 @@ func cmdBalance(args []string) error {
 
 	utxos := st.ListUTXOsForPubKey(pub)
 	var total uint64
+	nativeCount := 0
 	for _, u := range utxos {
+		if u.Entry.AssetID != (types.Hash{}) {
+			continue
+		}
 		sum, carry := bits.Add64(total, u.Entry.Value, 0)
 		if carry != 0 {
 			return errors.New("balance overflow")
 		}
 		total = sum
+		nativeCount++
 	}
 	return printJSON(map[string]any{
 		"balance": total,
-		"utxos":   len(utxos),
+		"utxos":   nativeCount,
 	})
 }
 
@@ -240,8 +245,7 @@ func cmdMine(args []string) error {
 	}
 	defer st.Close()
 
-	var txs []types.Tx
-	var totalFees uint64
+	var rawTxs []types.Tx
 	if strings.TrimSpace(*txsHex) != "" {
 		for _, part := range strings.Split(*txsHex, ",") {
 			raw, err := hex.DecodeString(strings.TrimSpace(part))
@@ -252,17 +256,12 @@ func cmdMine(args []string) error {
 			if err := tx.UnmarshalCanonical(raw); err != nil {
 				return fmt.Errorf("unmarshal tx: %w", err)
 			}
-			fee, _, err := st.ValidateTx(&tx)
-			if err != nil {
-				return fmt.Errorf("validate tx: %w", err)
-			}
-			sum, carry := bits.Add64(totalFees, fee, 0)
-			if carry != 0 {
-				return errors.New("fee overflow")
-			}
-			totalFees = sum
-			txs = append(txs, tx)
+			rawTxs = append(rawTxs, tx)
 		}
+	}
+	txs, totalFees := st.FilterBlockTxs(rawTxs)
+	if len(txs) != len(rawTxs) {
+		return errors.New("validate tx: one or more supplied transactions are invalid or conflict")
 	}
 
 	tipHeight, tipHash := st.Tip()
@@ -418,6 +417,9 @@ func cmdSend(args []string) error {
 	var inputs []types.TxInput
 	var collected uint64
 	for _, u := range utxos {
+		if u.Entry.AssetID != (types.Hash{}) {
+			continue
+		}
 		inputs = append(inputs, types.TxInput{
 			PrevOut: u.OutPoint,
 			PubKey:  senderPub[:],
@@ -622,15 +624,13 @@ func runNodeMinerLoop(
 		if ts < prevTS {
 			ts = prevTS
 		}
-		var selected []types.Tx
-		var totalFees uint64
-		for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
-			if fee, _, err := st.ValidateTx(&cand); err == nil {
-				selected = append(selected, cand)
-				totalFees += fee
-			}
-		}
+		selected, totalFees := st.FilterBlockTxs(pool.SelectForBlock(weight.MinBlockWeight))
 		subsidy := economics.BlockSubsidy(netID, nextH)
+		cbValue, ov := bits.Add64(subsidy, totalFees, 0)
+		if ov != 0 {
+			cbValue = subsidy
+			selected = nil
+		}
 		var hbuf [8]byte
 		binary.LittleEndian.PutUint64(hbuf[:], nextH)
 		cb := types.Tx{
@@ -638,7 +638,7 @@ func runNodeMinerLoop(
 			NetworkID: netID,
 			Type:      types.TxTypeCoinbase,
 			Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-			Outputs:   []types.TxOutput{{Value: subsidy + totalFees, RecipientPubKey: minerPub[:]}},
+			Outputs:   []types.TxOutput{{Value: cbValue, RecipientPubKey: minerPub[:]}},
 		}
 		allTxs := append([]types.Tx{cb}, selected...)
 		txids := make([]types.Hash, len(allTxs))

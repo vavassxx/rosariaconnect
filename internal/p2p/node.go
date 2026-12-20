@@ -328,11 +328,11 @@ func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
 	bh := blk.Header.Hash()
 
 	n.mu.Lock()
-	if n.markSeenBlockLocked(bh) {
-		n.mu.Unlock()
+	_, alreadySeen := n.seenBlocks[bh]
+	n.mu.Unlock()
+	if alreadySeen {
 		return
 	}
-	n.mu.Unlock()
 
 	if err := pow.CheckWith(&blk.Header, n.cfg.PoWFunc); err != nil {
 		n.penalize(pid, 100)
@@ -341,6 +341,9 @@ func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
 
 	err := n.store.ApplyBlock(&blk, n.cfg.BlockReward)
 	if errors.Is(err, storage.ErrDuplicateBlock) {
+		n.mu.Lock()
+		n.markSeenBlockLocked(bh)
+		n.mu.Unlock()
 		return
 	}
 	if errors.Is(err, storage.ErrInvalidChainLink) {
@@ -352,6 +355,10 @@ func (n *Node) handleIncomingBlock(pid peer.ID, payload []byte) {
 		n.penalize(pid, 50)
 		return
 	}
+
+	n.mu.Lock()
+	n.markSeenBlockLocked(bh)
+	n.mu.Unlock()
 
 	n.blocksReceived.Add(1)
 	n.pool.RemoveConfirmed(blk.Transactions)

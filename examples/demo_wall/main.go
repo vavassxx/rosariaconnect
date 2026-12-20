@@ -17,10 +17,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -684,7 +682,7 @@ func (s *wallServer) handleBoostPost(w http.ResponseWriter, r *http.Request) {
 
 	cctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	verifiedTxID, blockHeight, blockHash, err := s.verifyPaymentTx(cctx, txid, "", "", 1, true)
+	verifiedTxID, blockHeight, blockHash, err := s.verifyPaymentTx(cctx, txid, "", "", types.Coin/100, true)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("payment verification failed: %v", err))
 		return
@@ -761,21 +759,14 @@ func (s *wallServer) handleSlotsDepositStart(w http.ResponseWriter, r *http.Requ
 	if amtStr == "" {
 		amtStr = "0.1"
 	}
-	f, err := strconv.ParseFloat(amtStr, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 10000 {
+	amtUnits, err := wallet.ParseAssetAmount(amtStr, 12)
+	const minDepUnits = types.Coin / chipsPerRSRIA
+	const maxDepUnits = 10_000 * types.Coin
+	if err != nil || amtUnits < minDepUnits || amtUnits > maxDepUnits {
 		writeErr(w, http.StatusBadRequest, "amount must be between 0.001 and 10000 RSRIA")
 		return
 	}
-	chips := int64(math.Round(f * chipsPerRSRIA))
-	if chips < 1 {
-		chips = 1
-	}
-
-	amtUnits, err := wallet.ParseAssetAmount(amtStr, 12)
-	if err != nil || amtUnits == 0 {
-		writeErr(w, http.StatusBadRequest, "invalid RSRIA amount")
-		return
-	}
+	chips := int64(amtUnits / minDepUnits)
 	depID := randomHex(10)
 	exp := time.Now().Add(15 * time.Minute)
 	s.mu.Lock()

@@ -613,3 +613,14 @@ func (u *UTXOSet) ApplyBlock(blk *types.Block, expectedNetworkID uint32, blockRe
 	u.assets = staged.assets
 	return nil
 }
+
+// ApplyTxAtHeight validates and applies a single non-coinbase transaction to u in place,
+// returning its fee. Intended for staged candidate block assembly on a cloned UTXOSet.
+func (u *UTXOSet) ApplyTxAtHeight(tx *types.Tx, expectedNetworkID uint32, height uint64) (uint64, error) {
+	fee, _, err := u.ValidateTxAtHeight(tx, expectedNetworkID, height)
+	if err != nil {
+		return 0, err
+	}
+	u.applyTx(tx, height, false)
+	return fee, nil
+}

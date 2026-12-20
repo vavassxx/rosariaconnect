@@ -482,9 +482,12 @@ object ActionConfirmSheet {
     private fun parseRsriaToBaseUnits(raw: String): Long = parseDecimalToUnits(raw, 12)
 
     private fun parseDecimalToUnits(raw: String, decimals: Int): Long {
-        val cleaned = raw.trim()
+        val cleaned = raw.trim().replace(",", ".")
         if (cleaned.isEmpty()) return 0L
         val dec = BigDecimal(cleaned)
-        return dec.multiply(BigDecimal.TEN.pow(decimals.coerceIn(0, 12))).toLong()
+        val scaled = dec.multiply(BigDecimal.TEN.pow(decimals.coerceIn(0, 12)))
+        val units = scaled.setScale(0, java.math.RoundingMode.UNNECESSARY).longValueExact()
+        require(units > 0L) { "Amount must be positive" }
+        return units
     }
 }

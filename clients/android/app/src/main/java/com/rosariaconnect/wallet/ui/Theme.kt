@@ -40,7 +40,7 @@ object Theme {
     fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     fun formatRsria(baseUnits: Long): String {
-        val bd = BigDecimal(baseUnits).divide(BaseUnit, 6, RoundingMode.DOWN)
+        val bd = BigDecimal(baseUnits).divide(BaseUnit, 12, RoundingMode.DOWN)
         return "${bd.stripTrailingZeros().toPlainString()} RSRIA"
     }
 

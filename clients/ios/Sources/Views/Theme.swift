@@ -22,22 +22,32 @@ enum Theme {
         let fmt = NumberFormatter()
         fmt.numberStyle = .decimal
         fmt.minimumFractionDigits = 0
-        fmt.maximumFractionDigits = 6
+        fmt.maximumFractionDigits = 12
         fmt.usesGroupingSeparator = false
         return "\(fmt.string(from: ns) ?? "0") RSRIA"
     }
 
-    static func parseRsria(_ input: String) throws -> Int64 {
+    static func parseDecimalUnits(_ input: String, decimals: Int) throws -> Int64 {
         let clean = input.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
-        guard !clean.isEmpty, let dec = Decimal(string: clean) else {
-            throw NSError(domain: "Rosaria", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid RSRIA amount"])
+        guard !clean.isEmpty, let dec = Decimal(string: clean), !dec.isNaN, dec > 0 else {
+            throw NSError(domain: "Rosaria", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid amount"])
         }
-        let scaled = dec * baseUnit
-        let val = NSDecimalNumber(decimal: scaled).int64Value
-        guard val > 0 else {
-            throw NSError(domain: "Rosaria", code: 2, userInfo: [NSLocalizedDescriptionKey: "Amount must be positive"])
+        let d = max(0, min(12, decimals))
+        let scaled = dec * pow(Decimal(10), d)
+        var rounded = Decimal()
+        var scaledCopy = scaled
+        NSDecimalRound(&rounded, &scaledCopy, 0, .plain)
+        guard rounded == scaled else {
+            throw NSError(domain: "Rosaria", code: 2, userInfo: [NSLocalizedDescriptionKey: "Too many decimal places (max \(d))"])
         }
-        return val
+        guard rounded >= 1, rounded <= Decimal(Int64.max) else {
+            throw NSError(domain: "Rosaria", code: 3, userInfo: [NSLocalizedDescriptionKey: "Amount out of int64 range"])
+        }
+        return NSDecimalNumber(decimal: rounded).int64Value
+    }
+
+    static func parseRsria(_ input: String) throws -> Int64 {
+        try parseDecimalUnits(input, decimals: 12)
     }
 
     static func copy(_ text: String) {

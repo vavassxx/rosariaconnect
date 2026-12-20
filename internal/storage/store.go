@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"sync"
 	"time"
 
@@ -279,13 +280,53 @@ func validateBlockStructure(blk *types.Block) error {
 		return fmt.Errorf("%w: block weight %d > %d", ledger.ErrWeightExceeded, w, weight.MaxBlockWeightCeiling)
 	}
 	txids := make([]types.Hash, len(blk.Transactions))
+	seenTx := make(map[types.Hash]struct{}, len(blk.Transactions))
 	for i := range blk.Transactions {
-		txids[i] = blk.Transactions[i].TxID()
+		id := blk.Transactions[i].TxID()
+		if _, dup := seenTx[id]; dup {
+			return fmt.Errorf("%w: duplicate txid %x", ledger.ErrInvalidBlock, id)
+		}
+		seenTx[id] = struct{}{}
+		txids[i] = id
 	}
 	if want := types.ComputeMerkleRoot(blk.Header.NetworkID, blk.Header.Version, txids); blk.Header.MerkleRoot != want {
 		return fmt.Errorf("%w: merkle root mismatch", ledger.ErrInvalidBlock)
 	}
 	return nil
+}
+
+// FilterBlockTxs validates and applies candidate transactions sequentially against a cloned
+// UTXO/Service/Asset snapshot at tipHeight+1, skipping any transaction that conflicts with
+// an earlier selected transaction or would overflow totalFees.
+func (s *Store) FilterBlockTxs(candidates []types.Tx) ([]types.Tx, uint64) {
+	s.mu.Lock()
+	staged := s.utxo.Clone()
+	netID := s.networkID
+	nextH := s.tipHeight + 1
+	s.mu.Unlock()
+
+	var selected []types.Tx
+	var totalFees uint64
+	seen := make(map[types.Hash]struct{}, len(candidates))
+	for i := range candidates {
+		cand := candidates[i]
+		id := cand.TxID()
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		fee, err := staged.ApplyTxAtHeight(&cand, netID, nextH)
+		if err != nil {
+			continue
+		}
+		sum, carry := bits.Add64(totalFees, fee, 0)
+		if carry != 0 {
+			continue
+		}
+		seen[id] = struct{}{}
+		selected = append(selected, cand)
+		totalFees = sum
+	}
+	return selected, totalFees
 }
 
 func (s *Store) expectedBitsForChild(parentHash types.Hash, childHeight uint64) (uint32, uint64, error) {
@@ -579,6 +620,18 @@ func (s *Store) pruneLocked(keepRecent uint64) (int64, error) {
 
 	var pruned int64
 	for _, item := range toPrune {
+		// Reclaim full block body from block_index while preserving the canonical header
+		// so DAA timestamp lookups remain functional at any prune depth.
+		var raw []byte
+		if qErr := tx.QueryRow(`SELECT raw FROM blocks WHERE height = ?`, item.hBytes).Scan(&raw); qErr == nil && len(raw) > 0 {
+			var b types.Block
+			if b.UnmarshalCanonical(raw) == nil {
+				hdrOnly := (&types.Block{Header: b.Header}).MarshalCanonical()
+				if _, err := tx.Exec(`UPDATE block_index SET raw = ? WHERE hash = ? AND in_main = 1`, hdrOnly, item.hash); err != nil {
+					return 0, err
+				}
+			}
+		}
 		res, err := tx.Exec(`DELETE FROM blocks WHERE height = ?`, item.hBytes)
 		if err != nil {
 			return 0, err
@@ -617,6 +670,9 @@ func (s *Store) GetBlockByHash(h types.Hash) (types.Block, error) {
 	var blk types.Block
 	if err := blk.UnmarshalCanonical(raw); err != nil {
 		return types.Block{}, err
+	}
+	if len(blk.Transactions) == 0 {
+		return types.Block{}, ErrBlockPruned
 	}
 	return blk, nil
 }
