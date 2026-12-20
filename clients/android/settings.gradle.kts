@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "RosariaWallet"
-include(":app")
+rootProject.name = "RosariaConnect"
+include(":app", ":messenger")

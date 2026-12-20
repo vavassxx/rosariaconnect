@@ -616,6 +616,33 @@ final class WalletRepository: ObservableObject {
             notifications.post(title: "RNA Token Created", body: "\(link.assetSymbol) submitted")
             return "Created RNA \(link.assetSymbol)"
 
+        case "messenger-link":
+            let raw = try callGo {
+                MobileWalletExportMessengerBridgeJSON(backup, pass, rpcUrl, rpcToken, relayMaddr, $0)
+            }
+            if link.callback.hasPrefix("http://") || link.callback.hasPrefix("https://") {
+                var cbErr: NSError?
+                MobilePostCallbackJSON(link.callback, raw, &cbErr)
+                if let cbErr { throw cbErr }
+            } else if let dict = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+                      var comps = URLComponents(string: link.callback) {
+                var items = comps.queryItems ?? []
+                items.append(URLQueryItem(name: "messenger_priv", value: dict["messenger_priv_hex"] as? String ?? ""))
+                items.append(URLQueryItem(name: "messenger_pub", value: dict["messenger_pub"] as? String ?? ""))
+                items.append(URLQueryItem(name: "wallet_address", value: dict["wallet_address"] as? String ?? ""))
+                items.append(URLQueryItem(name: "rpc", value: dict["rpc_url"] as? String ?? ""))
+                items.append(URLQueryItem(name: "token", value: dict["rpc_token"] as? String ?? ""))
+                items.append(URLQueryItem(name: "relay", value: dict["relay"] as? String ?? ""))
+                comps.queryItems = items
+                if let targetURL = comps.url {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.open(targetURL, options: [:], completionHandler: nil)
+                    }
+                }
+            }
+            addLog("Linked Rosaria Messenger via bridge")
+            return "Messenger linked"
+
         case "chat":
             DispatchQueue.main.async {
                 if !link.relay.isEmpty { self.relayMaddr = link.relay }

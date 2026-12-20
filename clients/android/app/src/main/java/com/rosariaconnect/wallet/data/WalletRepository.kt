@@ -601,6 +601,19 @@ class WalletRepository(private val ctx: Context) {
         return res
     }
 
+    fun exportMessengerBridge(): JSONObject {
+        val pass = requirePass()
+        val raw = Mobile.walletExportMessengerBridgeJSON(
+            walletFile.readBytes(),
+            pass,
+            rpcUrl,
+            rpcToken,
+            relayMaddr
+        )
+        addLog("Exported isolated messenger bridge key")
+        return JSONObject(raw)
+    }
+
     fun postCallback(callbackUrl: String, payload: JSONObject) {
         Mobile.postCallbackJSON(callbackUrl, payload.toString())
         addLog("Delivered callback to $callbackUrl")

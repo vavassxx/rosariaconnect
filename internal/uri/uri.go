@@ -21,11 +21,12 @@ import (
 const Scheme = "rosaria"
 
 const (
-	ActionConnect     = "connect"
-	ActionPay         = "pay"
-	ActionChat        = "chat"
-	ActionSign        = "sign"
-	ActionAssetCreate = "asset-create"
+	ActionConnect       = "connect"
+	ActionPay           = "pay"
+	ActionChat          = "chat"
+	ActionSign          = "sign"
+	ActionAssetCreate   = "asset-create"
+	ActionMessengerLink = "messenger-link"
 )
 
 var (
@@ -180,6 +181,13 @@ func Parse(raw string) (Request, error) {
 		}
 		req.Callback = strings.TrimSpace(q.Get("callback"))
 
+	case ActionMessengerLink:
+		req.Name = strings.TrimSpace(q.Get("name"))
+		req.Callback = strings.TrimSpace(q.Get("callback"))
+		if req.Callback == "" {
+			return Request{}, fmt.Errorf("%w: messenger-link requires callback", ErrInvalidParams)
+		}
+
 	default:
 		return Request{}, fmt.Errorf("%w: %q", ErrUnknownAction, action)
 	}
@@ -229,6 +237,9 @@ func (r Request) Build() string {
 		if r.Fee > 0 {
 			q.Set("fee", strconv.FormatUint(r.Fee, 10))
 		}
+		set("callback", r.Callback)
+	case ActionMessengerLink:
+		set("name", r.Name)
 		set("callback", r.Callback)
 	}
 	u := url.URL{Scheme: Scheme, Host: r.Action, RawQuery: q.Encode()}

@@ -109,7 +109,9 @@
 - [x] **S20b — RNA Studio (15 000 RSRIA), отслеживание токенов по ID в кошельках и Rosaria Home с AMM Swap**
   - Цель: поднять регистрационную комиссию `ASSET_CREATE` до `15 000 RSRIA`, исправить передачу `asset_id` в `GetUTXO`/`SyncFromRPC`, добавить `GetAsset`/`ListAssets` в Core API и SDK, реализовать подтягивание токена и его баланса по `Asset ID` во всех кошельках (Android, iOS, `rosaria-wallet`, `rosaria-tui`), переработать `examples/demo_wall` в таб-портал **Rosaria Home** с конструктором RNA и свапом `RSRIA ⇄ RNA`.
   - Заметки: выполнен 2026-12-20; `AssetCreateMinRegFee = 15_000 RSRIA`, `internal/wallet/rna.go` (`CreateAsset`, `CreateAssetTransfer`, `AssetBalance`), `rosaria://asset-create`, `pkg/mobile` + Android/iOS трекинг RNA по ID, `examples/demo_wall/rna_swap.go` + новый таб-интерфейс Rosaria Home.
-- [ ] **S21 — Полноценный E2EE-мессенджер (отдельное приложение + SQLite-хранилище чатов/контактов + мост к кошельку/ноде)**
+- [x] **S21 — Полноценный E2EE-мессенджер (отдельное приложение + SQLite-хранилище чатов/контактов + мост к кошельку/ноде)**
+  - Цель: превратить примитивный обмен сообщениями в самостоятельный E2EE-мессенджер с контактами, личными и групповыми чатами, вложениями до 1 MiB, историей в SQLite и привязкой кошелька/ноды через изолированный мост (без передачи сид-фразы и ключей траты).
+  - Заметки: выполнен 2026-12-20; реализованы `internal/messenger/store.go` + `service.go` (SQLite WAL: `contacts`, `chats`, `messages`, `relays`, E2EE-группы, вложения), мост `rosaria://messenger-link` + Unix-сокет `messenger_bridge` в `rosaria-tui`, фасад `pkg/mobile/messenger.go`, десктопное приложение `cmd/rosaria-messenger` (CLI/daemon/TUI), отдельные мобильные приложения `clients/android/messenger` (`com.rosariaconnect.messenger`, `rosaria-chat://`) и `clients/ios-messenger` (`RosariaMessenger.ipa`) со сборкой в CI.
 - [ ] **S22 — Нативные десктопные GUI-приложения: GTK4/Libadwaita на C (Linux) и SwiftUI (macOS) поверх Go-демона**
 
 ### Операционные вехи владельца (вне кодовых этапов)

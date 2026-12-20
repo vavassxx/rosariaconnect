@@ -46,7 +46,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build rosariad, rosaria-wallet, and rosaria-tui
+      - name: Build rosariad, rosaria-wallet, rosaria-tui, and rosaria-messenger
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
@@ -56,6 +56,7 @@ jobs:
           go build -trimpath -o "dist/rosariad-${GOOS}-${GOARCH}" ./cmd/rosariad
           go build -trimpath -o "dist/rosaria-wallet-${GOOS}-${GOARCH}" ./cmd/rosaria-wallet
           go build -trimpath -o "dist/rosaria-tui-${GOOS}-${GOARCH}" ./cmd/rosaria-tui
+          go build -trimpath -o "dist/rosaria-messenger-${GOOS}-${GOARCH}" ./cmd/rosaria-messenger
       - uses: actions/upload-artifact@v6
         with:
           name: rosariaconnect-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -95,13 +96,14 @@ jobs:
           gomobile init
       - name: Build Android AAR
         run: |
-          mkdir -p dist clients/android/app/libs
+          mkdir -p dist clients/android/app/libs clients/android/messenger/libs
           gomobile bind -v -ldflags="-checklinkname=0" -javapkg=com.rosariaconnect -target=android/arm64 -androidapi 26 -o clients/android/app/libs/rosaria-mobile.aar ./pkg/mobile
+          cp clients/android/app/libs/rosaria-mobile.aar clients/android/messenger/libs/rosaria-mobile.aar
           cp clients/android/app/libs/rosaria-mobile.aar dist/rosaria-mobile.aar
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.9"
-      - name: Build Android APK
+      - name: Build Android APKs (Wallet + Messenger)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -115,10 +117,12 @@ jobs:
             chmod 600 "$ANDROID_KEYSTORE_PATH"
             gradle -p clients/android assembleRelease --no-daemon
             cp clients/android/app/build/outputs/apk/release/app-release.apk dist/rosaria-wallet-android.apk
+            cp clients/android/messenger/build/outputs/apk/release/messenger-release.apk dist/rosaria-messenger-android.apk
             rm -f "$ANDROID_KEYSTORE_PATH"
           else
             gradle -p clients/android assembleDebug --no-daemon
             cp clients/android/app/build/outputs/apk/debug/app-debug.apk dist/rosaria-wallet-android-debug.apk
+            cp clients/android/messenger/build/outputs/apk/debug/messenger-debug.apk dist/rosaria-messenger-android-debug.apk
           fi
       - uses: actions/upload-artifact@v6
         with:
@@ -144,7 +148,7 @@ jobs:
         run: |
           mkdir -p clients/ios/Frameworks dist
           gomobile bind -v -ldflags="-checklinkname=0" -target=ios -iosversion=16.0 -o clients/ios/Frameworks/Mobile.xcframework ./pkg/mobile
-      - name: Build unsigned iOS IPA
+      - name: Build unsigned iOS IPAs (Wallet + Messenger)
         run: |
           cd clients/ios
           xcodegen generate
@@ -152,7 +156,13 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/RosariaConnect.app Payload/
           zip -qr ../../dist/RosariaConnect-ios-unsigned.ipa Payload
+          cd ../ios-messenger
+          xcodegen generate
+          xcodebuild -project RosariaMessenger.xcodeproj -scheme RosariaMessenger -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" -derivedDataPath build clean build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/RosariaMessenger.app Payload/
+          zip -qr ../../dist/RosariaMessenger-ios-unsigned.ipa Payload
       - uses: actions/upload-artifact@v6
         with:
           name: rosariaconnect-ios-ipa
-          path: dist/RosariaConnect-ios-unsigned.ipa
+          path: dist/

@@ -63,6 +63,7 @@ type Config struct {
 	EnableNAT   bool
 	MaxRelayTTL time.Duration
 	DefaultTTL  time.Duration
+	OnMessage   func(DecryptedMessage)
 }
 
 // Node runs the off-chain E2EE messenger over its own libp2p host.
@@ -323,9 +324,17 @@ func (n *Node) acceptEnvelope(env Envelope) bool {
 	if err != nil {
 		return false
 	}
+	msg := DecryptedMessage{
+		MsgID:      env.MsgID,
+		SenderPub:  sender,
+		Kind:       kind,
+		GroupID:    gid,
+		Body:       body,
+		ReceivedAt: time.Now(),
+	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if _, dup := n.seen[env.MsgID]; dup {
+		n.mu.Unlock()
 		return false
 	}
 	if len(n.seen) >= 10000 {
@@ -335,14 +344,12 @@ func (n *Node) acceptEnvelope(env Envelope) bool {
 	if len(n.inbox) >= maxLocalInbox {
 		n.inbox = n.inbox[1:]
 	}
-	n.inbox = append(n.inbox, DecryptedMessage{
-		MsgID:      env.MsgID,
-		SenderPub:  sender,
-		Kind:       kind,
-		GroupID:    gid,
-		Body:       body,
-		ReceivedAt: time.Now(),
-	})
+	n.inbox = append(n.inbox, msg)
+	cb := n.cfg.OnMessage
+	n.mu.Unlock()
+	if cb != nil {
+		cb(msg)
+	}
 	return true
 }
 

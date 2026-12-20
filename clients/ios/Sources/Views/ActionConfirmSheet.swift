@@ -91,6 +91,7 @@ struct ActionConfirmSheet: View {
         case "sign": return ("Sign Login Challenge", "signature", "Swipe to Sign & Login")
         case "pay": return ("Confirm Payment", "arrow.up.circle.fill", "Swipe to Pay")
         case "asset-create": return ("Create RNA Token", "sparkles.rectangle.stack.fill", "Swipe to Create Token")
+        case "messenger-link": return ("Link Rosaria Messenger", "bubble.left.and.bubble.right.fill", "Swipe to Link Messenger")
         case "chat": return ("Open Encrypted Chat", "lock.message.fill", "Swipe to Open Chat")
         default: return ("Confirm Action", "checkmark.shield.fill", "Swipe to Confirm")
         }
@@ -142,6 +143,9 @@ struct ActionConfirmSheet: View {
                             detailRow("MAX SUPPLY (BASE)", link.maxSupply > 0 ? String(link.maxSupply) : "Unlimited")
                             detailRow("NONCE", String(link.assetNonce))
                             detailRow("REGISTRATION FEE", "15,000 RSRIA + network weight fee")
+                        }
+                        if link.action == "messenger-link" {
+                            detailRow("SHARED ACCESS", "Derived E2EE chat key + wallet address + RPC/Relay (NO seed or spending keys)")
                         }
                         if !link.memo.isEmpty { detailRow("MEMO", link.memo) }
                         if !link.challenge.isEmpty { detailRow("CHALLENGE", link.challenge) }

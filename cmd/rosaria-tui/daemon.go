@@ -602,6 +602,29 @@ func (d *Daemon) dispatch(method string, raw json.RawMessage) (any, error) {
 		d.mu.Unlock()
 		return out, nil
 
+	case "messenger_bridge":
+		w, _, netID, err := d.requireWallet()
+		if err != nil {
+			return nil, err
+		}
+		mPriv, mPub, err := w.DeriveMessengerKey()
+		if err != nil {
+			return nil, err
+		}
+		wPub := w.PrimaryAddress()
+		d.mu.Lock()
+		rpcURL, rpcTok, relay := d.cfg.RPCURL, d.cfg.RPCToken, d.cfg.Relay
+		d.mu.Unlock()
+		return map[string]any{
+			"network_id":         netID,
+			"wallet_address":     hex.EncodeToString(wPub[:]),
+			"messenger_pub":      hex.EncodeToString(mPub[:]),
+			"messenger_priv_hex": hex.EncodeToString(mPriv.Serialize()),
+			"rpc_url":            rpcURL,
+			"rpc_token":          rpcTok,
+			"relay":              relay,
+		}, nil
+
 	case "notifications":
 		d.mu.Lock()
 		out := append([]Notification(nil), d.alerts...)

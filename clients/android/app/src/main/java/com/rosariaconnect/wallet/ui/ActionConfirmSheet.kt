@@ -171,6 +171,7 @@ object ActionConfirmSheet {
             "sign" -> Triple("Sign Login Challenge", svcName, "Swipe to Sign & Login")
             "pay" -> Triple("Confirm Payment", svcName, "Swipe to Pay")
             "asset-create" -> Triple("Create RNA Token", svcName, "Swipe to Create Token")
+            "messenger-link" -> Triple("Link Rosaria Messenger", svcName, "Swipe to Link Messenger")
             "chat" -> Triple("Open Encrypted Chat", "E2EE Messenger", "Swipe to Open Chat")
             else -> Triple("Rosaria Action", action, "Swipe to Confirm")
         }
@@ -230,6 +231,49 @@ object ActionConfirmSheet {
                 addRow("REGISTRATION FEE", "15,000 RSRIA + network weight fee")
                 addRow("CALLBACK URL", callback)
             }
+            "messenger-link" -> {
+                addRow("APP", svcName)
+                addRow("SHARED ACCESS", "Derived E2EE chat key + wallet address + RPC/Relay (NO seed or spending keys)")
+                addRow("CALLBACK", callback)
+            }
+            "messenger-link" -> {
+                repo.runAsync(
+                    work = {
+                        val bridge = repo.exportMessengerBridge()
+                        if (callback.startsWith("http://") || callback.startsWith("https://")) {
+                            repo.postCallback(callback, bridge)
+                            ""
+                        } else {
+                            val sep = if (callback.contains("?")) "&" else "?"
+                            val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
+                            callback + sep +
+                                "messenger_priv=" + enc(bridge.optString("messenger_priv_hex")) +
+                                "&messenger_pub=" + enc(bridge.optString("messenger_pub")) +
+                                "&wallet_address=" + enc(bridge.optString("wallet_address")) +
+                                "&rpc=" + enc(bridge.optString("rpc_url")) +
+                                "&token=" + enc(bridge.optString("rpc_token")) +
+                                "&relay=" + enc(bridge.optString("relay"))
+                        }
+                    },
+                    onSuccess = { redirectUri ->
+                        repo.pendingLink = null
+                        if (redirectUri.isNotEmpty()) {
+                            try {
+                                val intent = android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(redirectUri)
+                                )
+                                activity.startActivity(intent)
+                            } catch (e: Exception) {
+                                return@runAsync onError("Messenger app not installed: ${e.message}")
+                            }
+                        }
+                        onSuccess("Messenger linked to wallet", null)
+                    },
+                    onError = { onError(it.message ?: "Messenger link failed") }
+                )
+            }
+
             "chat" -> {
                 addRow("RECIPIENT PUBKEY", link.optString("to"))
                 addRow("RELAY", link.optString("relay"))
@@ -424,6 +468,44 @@ object ActionConfirmSheet {
                         onSuccess(msg, null)
                     },
                     onError = { onError(it.message ?: "Token creation failed") }
+                )
+            }
+
+            "messenger-link" -> {
+                repo.runAsync(
+                    work = {
+                        val bridge = repo.exportMessengerBridge()
+                        if (callback.startsWith("http://") || callback.startsWith("https://")) {
+                            repo.postCallback(callback, bridge)
+                            ""
+                        } else {
+                            val sep = if (callback.contains("?")) "&" else "?"
+                            val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
+                            callback + sep +
+                                "messenger_priv=" + enc(bridge.optString("messenger_priv_hex")) +
+                                "&messenger_pub=" + enc(bridge.optString("messenger_pub")) +
+                                "&wallet_address=" + enc(bridge.optString("wallet_address")) +
+                                "&rpc=" + enc(bridge.optString("rpc_url")) +
+                                "&token=" + enc(bridge.optString("rpc_token")) +
+                                "&relay=" + enc(bridge.optString("relay"))
+                        }
+                    },
+                    onSuccess = { redirectUri ->
+                        repo.pendingLink = null
+                        if (redirectUri.isNotEmpty()) {
+                            try {
+                                val intent = android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(redirectUri)
+                                )
+                                activity.startActivity(intent)
+                            } catch (e: Exception) {
+                                return@runAsync onError("Messenger app not installed: ${e.message}")
+                            }
+                        }
+                        onSuccess("Messenger linked to wallet", null)
+                    },
+                    onError = { onError(it.message ?: "Messenger link failed") }
                 )
             }
 
