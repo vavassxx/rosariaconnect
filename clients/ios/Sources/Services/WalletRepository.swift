@@ -14,6 +14,7 @@ final class WalletRepository: ObservableObject {
     @Published var inbox: [ChatMessage] = []
     @Published var logs: [String] = []
     @Published var pendingLink: RosariaLink?
+    @Published var pendingChatDraft: (to: String, text: String)?
     @Published var selectedTab: Int = 0
     @Published var keepAwake = false {
         didSet { UIApplication.shared.isIdleTimerDisabled = keepAwake }
@@ -511,7 +512,7 @@ final class WalletRepository: ObservableObject {
         }
     }
 
-    func executeDeepLink(_ link: RosariaLink, overrideFee: Int64 = 0) throws -> String {
+    func executeDeepLink(_ link: RosariaLink, overrideFee: Int64 = 0, overrideAmount: String = "") throws -> String {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
         let svcName = link.name.isEmpty ? "Service" : link.name
@@ -555,16 +556,17 @@ final class WalletRepository: ObservableObject {
 
         case "pay":
             // 0 delegates exact weight-based network fee calculation to Go wallet core.
+            let rawAmount = overrideAmount.trimmingCharacters(in: .whitespaces).isEmpty ? link.amount : overrideAmount
             let fee: Int64 = overrideFee > 0 ? overrideFee : (link.fee > 0 ? link.fee : 0)
             let txHex: String
             if !link.assetId.isEmpty {
                 let tok = try fetchAndTrackToken(link.assetId)
-                let units = try Theme.parseDecimalUnits(link.amount, decimals: tok.decimals)
+                let units = try Theme.parseDecimalUnits(rawAmount, decimals: tok.decimals)
                 txHex = try callGo {
                     MobileCreateAssetTransferHex(backup, pass, link.assetId, link.to, units, fee, rpcUrl, rpcToken, chainDbFile().path, $0)
                 }
             } else {
-                let units = try Theme.parseRsria(link.amount)
+                let units = try Theme.parseRsria(rawAmount)
                 if !rpcUrl.isEmpty {
                     txHex = try callGo { MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }
                 } else {
@@ -657,6 +659,7 @@ final class WalletRepository: ObservableObject {
         case "chat":
             DispatchQueue.main.async {
                 if !link.relay.isEmpty { self.relayMaddr = link.relay }
+                self.pendingChatDraft = (to: link.to, text: link.text)
                 self.selectedTab = 1
             }
             return "Opened encrypted chat"

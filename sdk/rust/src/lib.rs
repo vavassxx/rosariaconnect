@@ -68,7 +68,7 @@ impl Client {
             _ => String::new(),
         };
         let req = format!(
-            "POST /v1/rpc HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+            "POST /v1/rpc HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
             self.host_port,
             body.len(),
             auth_header,
@@ -124,7 +124,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let n = conn.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.contains("POST /v1/rpc HTTP/1.1"));
+            assert!(req.contains("POST /v1/rpc HTTP/1.0"));
             assert!(req.contains("Authorization: Bearer secret-token"));
             assert!(req.contains(r#""method":"GetNetworkInfo""#));
 

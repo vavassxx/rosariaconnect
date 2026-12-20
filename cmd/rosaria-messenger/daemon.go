@@ -116,31 +116,34 @@ func (d *MessengerDaemon) saveConfig() {
 	}
 }
 
-func (d *MessengerDaemon) loadOrCreateIdentity() (*secp256k1.PrivateKey, error) {
+func (d *MessengerDaemon) loadOrCreateIdentity() (*secp256k1.PrivateKey, string, error) {
 	if b, err := os.ReadFile(d.keyPath()); err == nil {
 		raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
 		if err == nil && len(raw) == 32 {
 			priv := secp256k1.PrivKeyFromBytes(raw)
 			if !priv.Key.IsZero() {
-				return priv, nil
+				return priv, "", nil
 			}
 		}
 	}
 	// Try auto-linking with an already-unlocked local wallet daemon on first start.
-	if d.walletSock != "" {
-		if priv, err := d.tryPullWalletBridge(); err == nil && priv != nil {
-			return priv, nil
+	d.mu.Lock()
+	hasWalletSock := d.walletSock != ""
+	d.mu.Unlock()
+	if hasWalletSock {
+		if priv, relay, err := d.tryPullWalletBridge(); err == nil && priv != nil {
+			return priv, relay, nil
 		}
 	}
 	priv, _, err := crypto.GenerateKey()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	_ = os.WriteFile(d.keyPath(), []byte(hex.EncodeToString(priv.Serialize())+"\n"), 0o600)
-	return priv, nil
+	return priv, "", nil
 }
 
-func (d *MessengerDaemon) tryPullWalletBridge() (*secp256k1.PrivateKey, error) {
+func (d *MessengerDaemon) tryPullWalletBridge() (*secp256k1.PrivateKey, string, error) {
 	var bridge struct {
 		NetworkID        uint32 `json:"network_id"`
 		WalletAddress    string `json:"wallet_address"`
@@ -154,15 +157,15 @@ func (d *MessengerDaemon) tryPullWalletBridge() (*secp256k1.PrivateKey, error) {
 	wsock := d.walletSock
 	d.mu.Unlock()
 	if err := CallDaemon(wsock, "messenger_bridge", nil, &bridge); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	raw, err := hex.DecodeString(strings.TrimSpace(bridge.MessengerPrivHex))
 	if err != nil || len(raw) != 32 {
-		return nil, errors.New("invalid messenger key from wallet bridge")
+		return nil, "", errors.New("invalid messenger key from wallet bridge")
 	}
 	priv := secp256k1.PrivKeyFromBytes(raw)
 	if priv.Key.IsZero() {
-		return nil, errors.New("zero key from wallet bridge")
+		return nil, "", errors.New("zero key from wallet bridge")
 	}
 	_ = os.WriteFile(d.keyPath(), []byte(hex.EncodeToString(priv.Serialize())+"\n"), 0o600)
 	d.mu.Lock()
@@ -174,10 +177,11 @@ func (d *MessengerDaemon) tryPullWalletBridge() (*secp256k1.PrivateKey, error) {
 	d.saveConfig()
 	svc := d.svc
 	d.mu.Unlock()
-	if svc != nil && strings.TrimSpace(bridge.Relay) != "" {
-		_ = svc.Store().AddRelay(bridge.Relay, "wallet-relay", true)
+	relay := strings.TrimSpace(bridge.Relay)
+	if svc != nil && relay != "" {
+		_ = svc.Store().AddRelay(relay, "wallet-relay", true)
 	}
-	return priv, nil
+	return priv, relay, nil
 }
 
 func (d *MessengerDaemon) startServiceWithIdentity(priv *secp256k1.PrivateKey) error {
@@ -199,12 +203,20 @@ func (d *MessengerDaemon) startServiceWithIdentity(priv *secp256k1.PrivateKey) e
 }
 
 func (d *MessengerDaemon) Start() error {
-	priv, err := d.loadOrCreateIdentity()
+	priv, relayAddr, err := d.loadOrCreateIdentity()
 	if err != nil {
 		return err
 	}
 	if err := d.startServiceWithIdentity(priv); err != nil {
 		return err
+	}
+	if relayAddr != "" {
+		d.mu.Lock()
+		svc := d.svc
+		d.mu.Unlock()
+		if svc != nil {
+			_ = svc.Store().AddRelay(relayAddr, "wallet-relay", true)
+		}
 	}
 	_ = os.Remove(d.sockPath)
 	ln, err := net.Listen("unix", d.sockPath)
@@ -346,12 +358,20 @@ func (d *MessengerDaemon) dispatch(method string, raw json.RawMessage) (any, err
 			d.walletSock = p.WalletSock
 			d.mu.Unlock()
 		}
-		priv, err := d.tryPullWalletBridge()
+		priv, relayAddr, err := d.tryPullWalletBridge()
 		if err != nil {
 			return nil, fmt.Errorf("wallet bridge failed (unlock rosaria-tui first): %w", err)
 		}
 		if err := d.startServiceWithIdentity(priv); err != nil {
 			return nil, err
+		}
+		if relayAddr != "" {
+			d.mu.Lock()
+			cur := d.svc
+			d.mu.Unlock()
+			if cur != nil {
+				_ = cur.Store().AddRelay(relayAddr, "wallet-relay", true)
+			}
 		}
 		return d.status(), nil
 

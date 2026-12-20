@@ -17,6 +17,7 @@ import (
 
 func newMockCoreRPC(t *testing.T) *httptest.Server {
 	t.Helper()
+	seen := make(map[string]bool)
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Method string          `json:"method"`
@@ -41,7 +42,13 @@ func newMockCoreRPC(t *testing.T) *httptest.Server {
 				return
 			}
 			id := tx.TxID()
-			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]string{"txid": hex.EncodeToString(id[:])}})
+			idHex := hex.EncodeToString(id[:])
+			if seen[idHex] {
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -32002, "message": "mempool: transaction already in pool"}})
+				return
+			}
+			seen[idHex] = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]string{"txid": idHex}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -32601, "message": "not found"}})
 		}

@@ -240,19 +240,6 @@ struct WalletView: View {
             }
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("Wallet")
-            .onAppear { applyPendingLinkIfNeeded() }
-            .onChange(of: repo.pendingLink?.action) { _ in applyPendingLinkIfNeeded() }
         }
-    }
-
-    private func applyPendingLinkIfNeeded() {
-        guard let link = repo.pendingLink, link.action == "pay" else { return }
-        toAddr = link.to
-        amount = link.amount
-        if link.fee > 0 {
-            autoFee = false
-            feeText = String(link.fee)
-        }
-        repo.pendingLink = nil
     }
 }

@@ -245,8 +245,16 @@ object ActionConfirmSheet {
         }
         root.addView(card)
 
+        var manualAmountEdit: com.google.android.material.textfield.TextInputEditText? = null
         var manualFeeEdit: com.google.android.material.textfield.TextInputEditText? = null
         if (action == "pay") {
+            if (link.optString("amount").isBlank()) {
+                val hint = if (link.optString("asset_id").isBlank()) "Amount (RSRIA)" else "Amount (RNA token)"
+                val (aTil, aEd) = Theme.inputField(activity, hint, numeric = false)
+                aEd.inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+                manualAmountEdit = aEd
+                root.addView(aTil)
+            }
             val initFee = link.optLong("fee", 0L)
             val (fTil, fEd) = Theme.inputField(
                 activity,
@@ -268,7 +276,8 @@ object ActionConfirmSheet {
         swiper = SwipeToConfirmView(activity, swipeLabel) {
             statusView.visibility = View.GONE
             val overrideFee = manualFeeEdit?.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-            executeAction(activity, repo, link, overrideFee, onSuccess = { msg, navTab ->
+            val overrideAmt = manualAmountEdit?.text?.toString()?.trim().orEmpty()
+            executeAction(activity, repo, link, overrideFee, overrideAmt, onSuccess = { msg, navTab ->
                 Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
                 dialog.dismiss()
                 onCompleted(navTab)
@@ -301,6 +310,7 @@ object ActionConfirmSheet {
         repo: WalletRepository,
         link: JSONObject,
         overrideFee: Long,
+        overrideAmount: String,
         onSuccess: (String, Int?) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -366,7 +376,7 @@ object ActionConfirmSheet {
 
             "pay" -> {
                 val to = link.optString("to")
-                val amtStr = link.optString("amount").ifBlank { "0" }
+                val amtStr = overrideAmount.ifBlank { link.optString("amount") }
                 val assetId = link.optString("asset_id")
                 val memo = link.optString("memo")
                 repo.runAsync(

@@ -102,14 +102,14 @@ struct ChatView: View {
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("Chat")
             .onAppear { applyPendingChat() }
-            .onChange(of: repo.pendingLink?.action) { _ in applyPendingChat() }
+            .onChange(of: repo.pendingChatDraft?.to) { _ in applyPendingChat() }
         }
     }
 
     private func applyPendingChat() {
-        guard let link = repo.pendingLink, link.action == "chat" else { return }
-        toPub = link.to
-        msgText = link.text
-        repo.pendingLink = nil
+        guard let draft = repo.pendingChatDraft else { return }
+        toPub = draft.to
+        msgText = draft.text
+        repo.pendingChatDraft = nil
     }
 }

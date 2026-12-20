@@ -366,6 +366,8 @@
             <input id="poolReserveAsset" value="10000" placeholder="10000">
           </div>
         </div>
+        <label class="fld">Admin Token (из лога запуска Rosaria Home)</label>
+        <input id="poolAdminToken" type="password" placeholder="Вставьте Admin Token для управления пулами">
         <button class="sec" id="btnCreatePool">💧 Открыть / обновить пул</button>
 
         <h3>Активные пулы</h3>
@@ -729,8 +731,11 @@ $('btnFlipSwap').onclick = () => {
 
 $('btnCreatePool').onclick = async () => {
   try {
+    const adminTok = $('poolAdminToken').value.trim();
+    const hdrs = adminTok ? {'X-Admin-Token': adminTok} : {};
     await api('/api/swap/pool', {
       method: 'POST',
+      headers: hdrs,
       body: JSON.stringify({
         asset_id: $('poolAssetId').value.trim(),
         reserve_rsria: $('poolReserveRsria').value.trim(),

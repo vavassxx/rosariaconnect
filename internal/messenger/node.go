@@ -24,7 +24,7 @@ import (
 const ProtocolID = protocol.ID("/rosaria/messenger/1.0.0")
 
 const (
-	maxMsgSize         = 2 * 1024 * 1024
+	maxMsgSize         = 4 * 1024 * 1024
 	streamDeadline     = 10 * time.Second
 	defaultTTL         = 24 * time.Hour
 	maxRelayTTL        = 7 * 24 * time.Hour
@@ -316,9 +316,10 @@ func (n *Node) handleStream(s network.Stream) {
 			_ = writePacket(s, cmdAck, []byte("unauth"))
 			return
 		}
-		envs := n.popRelay(req.PubKey, now)
-		out, _ := json.Marshal(envs)
-		_ = writePacket(s, cmdBatch, out)
+		envs, out := n.popRelayBatch(req.PubKey, now, maxMsgSize-64)
+		if err := writePacket(s, cmdBatch, out); err != nil && len(envs) > 0 {
+			n.restoreRelay(req.PubKey, envs)
+		}
 	}
 }
 
@@ -398,18 +399,59 @@ func (n *Node) storeForRelay(env Envelope) bool {
 	return true
 }
 
-func (n *Node) popRelay(pub [crypto.PubKeySize]byte, now int64) []Envelope {
+// popRelayBatch pops up to maxBytes of JSON-encoded valid envelopes without dropping
+// remaining queued envelopes when a recipient has multiple large attachments waiting.
+func (n *Node) popRelayBatch(pub [crypto.PubKeySize]byte, now int64, maxBytes int) ([]Envelope, []byte) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	q := n.relay[pub]
-	delete(n.relay, pub)
 	var valid []Envelope
 	for _, e := range q {
 		if e.ExpiresAt > now {
 			valid = append(valid, e)
 		}
 	}
-	return valid
+	if len(valid) == 0 {
+		delete(n.relay, pub)
+		return nil, []byte("[]")
+	}
+	var batch []Envelope
+	var rest []Envelope
+	size := 2 // "[]"
+	for i, e := range valid {
+		eb, err := json.Marshal(e)
+		if err != nil {
+			continue
+		}
+		extra := len(eb)
+		if len(batch) > 0 {
+			extra++ // comma
+		}
+		if len(batch) > 0 && size+extra > maxBytes {
+			rest = valid[i:]
+			break
+		}
+		batch = append(batch, e)
+		size += extra
+	}
+	if len(rest) == 0 {
+		delete(n.relay, pub)
+	} else {
+		n.relay[pub] = rest
+	}
+	out, _ := json.Marshal(batch)
+	return batch, out
+}
+
+func (n *Node) restoreRelay(pub [crypto.PubKeySize]byte, envs []Envelope) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	cur := n.relay[pub]
+	merged := append(append([]Envelope(nil), envs...), cur...)
+	if len(merged) > maxInboxPerPubKey {
+		merged = merged[len(merged)-maxInboxPerPubKey:]
+	}
+	n.relay[pub] = merged
 }
 
 func writePacket(w io.Writer, cmd byte, payload []byte) error {

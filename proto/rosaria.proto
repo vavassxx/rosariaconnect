@@ -13,6 +13,11 @@ enum TxType {
   TX_TYPE_BURN = 3;
   TX_TYPE_SERVICE_ANNOUNCEMENT = 4;
   TX_TYPE_SERVICE_UPDATE = 5;
+  TX_TYPE_ASSET_CREATE = 6;
+  TX_TYPE_ASSET_MINT = 7;
+  TX_TYPE_ASSET_BURN = 8;
+  TX_TYPE_ASSET_AUTH_TRANSFER = 9;
+  TX_TYPE_ASSET_AUTH_REVOKE = 10;
 }
 
 message OutPoint {
@@ -27,8 +32,9 @@ message TxInput {
 }
 
 message TxOutput {
-  uint64 value = 1;            // integer base units (12 decimal places)
+  uint64 value = 1;            // integer base units (12 decimal places for native RSRIA)
   bytes recipient_pubkey = 2;  // 33 bytes compressed secp256k1 pubkey (empty only for BURN outputs)
+  bytes asset_id = 3;          // empty for native RSRIA, 32 bytes for Rosaria Native Assets (RNA)
 }
 
 message Tx {
@@ -77,4 +83,29 @@ message ServiceUpdate {
   string summary = 5;         // <= 256 bytes UTF-8
   uint32 status = 6;          // 0 = active, 1 = deprecated
   bytes owner_signature = 7;  // 64 bytes EC-Schnorr-DCRv0 signature by original owner_pubkey
+}
+
+message AssetCreatePayload {
+  uint64 nonce = 1;
+  string name = 2;             // 1..64 bytes UTF-8
+  string symbol = 3;           // 1..16 bytes UTF-8
+  uint32 decimals = 4;         // 0..12
+  uint64 initial_supply = 5;
+  uint64 max_supply = 6;       // 0 = unlimited while issuer authority is active
+  bytes creator_pubkey = 7;    // 33 bytes compressed secp256k1 pubkey
+  bytes metadata_hash = 8;     // optional 32-byte digest of off-chain metadata
+}
+
+message AssetMintPayload {
+  bytes asset_id = 1;          // 32 bytes
+  uint64 amount = 2;
+}
+
+message AssetAuthTransferPayload {
+  bytes asset_id = 1;          // 32 bytes
+  bytes new_issuer_pubkey = 2; // 33 bytes compressed secp256k1 pubkey
+}
+
+message AssetAuthRevokePayload {
+  bytes asset_id = 1;          // 32 bytes
 }

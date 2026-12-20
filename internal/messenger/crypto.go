@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -89,7 +90,8 @@ func EncryptEnvelope(
 	body []byte,
 	ttl time.Duration,
 ) (Envelope, error) {
-	if len(body) > MaxAttachmentBytes+4096 {
+	maxBodyBytes := base64.StdEncoding.EncodedLen(MaxAttachmentBytes) + 4096
+	if len(body) > maxBodyBytes {
 		return Envelope{}, ErrTooLarge
 	}
 	recKey, err := secp256k1.ParsePubKey(recipientPub[:])

@@ -207,10 +207,13 @@ func (r Request) Build() string {
 	case ActionConnect:
 		set("name", r.Name)
 		set("rpc", r.RPC)
+		set("token", r.Token)
 		set("relay", r.Relay)
+		set("challenge", r.Challenge)
 		set("callback", r.Callback)
 		set("scope", r.Scope)
 	case ActionPay:
+		set("name", r.Name)
 		set("to", r.To)
 		set("amount", r.Amount)
 		set("asset", r.AssetID)
@@ -218,11 +221,13 @@ func (r Request) Build() string {
 			q.Set("fee", strconv.FormatUint(r.Fee, 10))
 		}
 		set("memo", r.Memo)
+		set("callback", r.Callback)
 	case ActionChat:
 		set("to", r.To)
 		set("relay", r.Relay)
 		set("text", r.Text)
 	case ActionSign:
+		set("name", r.Name)
 		set("challenge", r.Challenge)
 		set("callback", r.Callback)
 	case ActionAssetCreate:

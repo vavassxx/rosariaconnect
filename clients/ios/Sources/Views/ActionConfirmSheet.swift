@@ -83,6 +83,7 @@ struct ActionConfirmSheet: View {
 
     @State private var isProcessing = false
     @State private var errorMsg = ""
+    @State private var customAmountText = ""
     @State private var customFeeText = ""
 
     private var meta: (title: String, icon: String, swipe: String) {
@@ -125,6 +126,14 @@ struct ActionConfirmSheet: View {
                             detailRow("AMOUNT", val)
                         }
                         if link.action == "pay" {
+                            if link.amount.isEmpty {
+                                TextField(
+                                    link.assetId.isEmpty ? "Amount (RSRIA)" : "Amount (RNA token)",
+                                    text: $customAmountText
+                                )
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                            }
                             detailRow("NETWORK FEE", link.fee > 0 ? Theme.formatRsria(link.fee) : "Auto (exact min by tx weight)")
                             TextField("Custom Fee (base units, blank = Auto)", text: $customFeeText)
                                 .keyboardType(.numberPad)
@@ -163,9 +172,10 @@ struct ActionConfirmSheet: View {
                         isProcessing = true
                         errorMsg = ""
                         let overrideFee = Int64(customFeeText.trimmingCharacters(in: .whitespaces)) ?? 0
+                        let overrideAmt = customAmountText.trimmingCharacters(in: .whitespaces)
                         DispatchQueue.global(qos: .userInitiated).async {
                             do {
-                                _ = try repo.executeDeepLink(link, overrideFee: overrideFee)
+                                _ = try repo.executeDeepLink(link, overrideFee: overrideFee, overrideAmount: overrideAmt)
                                 DispatchQueue.main.async {
                                     repo.pendingLink = nil
                                     dismiss()

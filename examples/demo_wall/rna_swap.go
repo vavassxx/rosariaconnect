@@ -452,8 +452,14 @@ func (s *wallServer) verifyPaymentTx(
 			return "", 0, "", fmt.Errorf("tx pays %d to house, need at least %d", paid, minAmount)
 		}
 		if !requireConfirmed {
-			if subID, err := s.client.SubmitTransaction(ctx, strings.TrimSpace(txHex)); err == nil && subID != "" {
+			subID, subErr := s.client.SubmitTransaction(ctx, strings.TrimSpace(txHex))
+			if subErr == nil && subID != "" {
 				return strings.ToLower(subID), 0, "", nil
+			}
+			// Wallets broadcast the signed tx to the node before firing the HTTP callback,
+			// so mempool.ErrAlreadyInPool proves the node already validated & accepted this exact tx.
+			if subErr != nil && strings.Contains(subErr.Error(), mempool.ErrAlreadyInPool.Error()) {
+				return actualHex, 0, "", nil
 			}
 			// Fallback: tx may already be confirmed on chain.
 		}
