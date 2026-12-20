@@ -52,13 +52,24 @@ func TestMessengerServiceChatsGroupsAttachmentsAndPersistence(t *testing.T) {
 		}
 	}
 
-	// 1. Contacts & direct chat.
+	// 1. Contacts & direct chat (OpenDirectChat must preserve existing wallet_addr/note).
+	if err := alice.Store().UpsertContact(Contact{
+		PubKey:     bob.PubKey(),
+		Alias:      "Bob",
+		WalletAddr: bob.PubKey(),
+		Note:       "core dev",
+	}); err != nil {
+		t.Fatalf("UpsertContact alice->bob: %v", err)
+	}
 	if err := bob.Store().UpsertContact(Contact{PubKey: alice.PubKey(), Alias: "Alice"}); err != nil {
 		t.Fatalf("UpsertContact: %v", err)
 	}
 	chatAB, err := alice.OpenDirectChat(bob.PubKey(), "Bob")
 	if err != nil {
 		t.Fatalf("OpenDirectChat: %v", err)
+	}
+	if c, ok, err := alice.Store().GetContact(bob.PubKey()); err != nil || !ok || c.WalletAddr != bob.PubKey() || c.Note != "core dev" {
+		t.Fatalf("OpenDirectChat clobbered contact metadata: ok=%v c=%+v err=%v", ok, c, err)
 	}
 	if _, err := alice.SendText(ctx, chatAB.ChatID, "Привет, Боб!"); err != nil {
 		t.Fatalf("SendText direct: %v", err)

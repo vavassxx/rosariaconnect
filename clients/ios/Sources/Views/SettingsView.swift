@@ -41,27 +41,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    GlassCard {
-                        Text("Notifications (\(repo.notifications.unreadCount) unread)")
-                            .font(.headline)
-                            .foregroundColor(Theme.textPrimary)
-                        if repo.notifications.items.isEmpty {
-                            Text("No notifications yet.")
-                                .font(.caption)
-                                .foregroundColor(Theme.textSecondary)
-                        } else {
-                            ForEach(repo.notifications.items.prefix(8)) { item in
-                                Text("[\(item.time)] \(item.title): \(item.body)")
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundColor(item.unread ? Theme.accent : Theme.textSecondary)
-                            }
-                        }
-                        Button("Mark All Read") {
-                            repo.notifications.markAllRead()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Theme.accent)
-                    }
+                    NotificationsCard(notifications: repo.notifications)
 
                     GlassCard {
                         Text("Security & Backup")
@@ -100,6 +80,34 @@ struct SettingsView: View {
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("Settings")
             .onAppear { bioEnabled = repo.biometrics.isEnabled() }
+        }
+    }
+}
+
+private struct NotificationsCard: View {
+    @ObservedObject var notifications: NotificationHelper
+
+    var body: some View {
+        GlassCard {
+            Text("Notifications (\(notifications.unreadCount) unread)")
+                .font(.headline)
+                .foregroundColor(Theme.textPrimary)
+            if notifications.items.isEmpty {
+                Text("No notifications yet.")
+                    .font(.caption)
+                    .foregroundColor(Theme.textSecondary)
+            } else {
+                ForEach(notifications.items.prefix(8)) { item in
+                    Text("[\(item.time)] \(item.title): \(item.body)")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(item.unread ? Theme.accent : Theme.textSecondary)
+                }
+            }
+            Button("Mark All Read") {
+                notifications.markAllRead()
+            }
+            .buttonStyle(.bordered)
+            .tint(Theme.accent)
         }
     }
 }

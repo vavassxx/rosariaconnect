@@ -585,7 +585,7 @@ final class WalletRepository: ObservableObject {
                     "txid": txid,
                     "tx_hex": txHex,
                     "to": link.to,
-                    "amount": link.amount,
+                    "amount": rawAmount,
                     "asset_id": link.assetId,
                     "memo": link.memo,
                 ]
@@ -595,7 +595,7 @@ final class WalletRepository: ObservableObject {
                 MobilePostCallbackJSON(link.callback, payload, &cbErr)
                 if let cbErr { throw cbErr }
             }
-            notifications.post(title: "Payment Confirmed", body: "\(link.amount) sent")
+            notifications.post(title: "Payment Confirmed", body: "\(rawAmount) sent")
             return txid.isEmpty ? "Payment signed" : "Paid (txid: \(txid.prefix(12))...)"
 
         case "asset-create":

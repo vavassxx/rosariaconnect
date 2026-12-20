@@ -117,15 +117,18 @@ func (s *Service) OpenDirectChat(peerPubHex, alias string) (Chat, error) {
 	}
 	clean := hex.EncodeToString(pub[:])
 	title := strings.TrimSpace(alias)
-	if c, ok, err := s.store.GetContact(clean); err == nil && ok {
+	if existing, ok, err := s.store.GetContact(clean); err == nil && ok {
 		if title == "" {
-			title = c.Alias
+			title = existing.Alias
+		} else if title != existing.Alias {
+			existing.Alias = title
+			_ = s.store.UpsertContact(existing)
 		}
+	} else if title != "" {
+		_ = s.store.UpsertContact(Contact{PubKey: clean, Alias: title})
 	}
 	if title == "" {
 		title = clean[:12] + "..."
-	} else {
-		_ = s.store.UpsertContact(Contact{PubKey: clean, Alias: title})
 	}
 	chatID := "direct:" + clean
 	if err := s.store.UpsertChat(Chat{

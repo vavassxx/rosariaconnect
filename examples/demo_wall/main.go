@@ -816,14 +816,6 @@ func (s *wallServer) handleSlotsDepositCallback(w http.ResponseWriter, r *http.R
 		return
 	}
 	txid := strings.TrimSpace(req.TxID)
-	if len(txid) != 64 {
-		writeErr(w, http.StatusBadRequest, "txid must be 64-char hex")
-		return
-	}
-	if _, err := hex.DecodeString(txid); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid txid hex")
-		return
-	}
 
 	s.mu.Lock()
 	dep, ok := s.pendingDeps[depID]

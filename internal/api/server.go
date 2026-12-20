@@ -398,7 +398,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 			"previous_hash": hex.EncodeToString(hdr.PreviousHash[:]),
 			"merkle_root":   hex.EncodeToString(hdr.MerkleRoot[:]),
 			"timestamp":     hdr.Timestamp,
-			"bits":          hdr.Bits,
+			"bits":          fmt.Sprintf("0x%08x", hdr.Bits),
 			"nonce":         hdr.Nonce,
 			"raw_hex":       hex.EncodeToString(hdr.MarshalCanonical()),
 		}, nil
@@ -433,17 +433,6 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 			return nil, &RPCError{Code: -32004, Message: err.Error()}
 		}
 		bh := blk.Header.Hash()
-		if method == "GetBlockHeader" {
-			return map[string]any{
-				"hash":          hex.EncodeToString(bh[:]),
-				"height":        blk.Header.Height,
-				"previous_hash": hex.EncodeToString(blk.Header.PreviousHash[:]),
-				"merkle_root":   hex.EncodeToString(blk.Header.MerkleRoot[:]),
-				"timestamp":     blk.Header.Timestamp,
-				"bits":          fmt.Sprintf("0x%08x", blk.Header.Bits),
-				"nonce":         blk.Header.Nonce,
-			}, nil
-		}
 		return map[string]any{
 			"hash":      hex.EncodeToString(bh[:]),
 			"height":    blk.Header.Height,
