@@ -526,11 +526,20 @@ func (w *Wallet) SyncFromRPC(ctx context.Context, rpcURL, rpcToken string) error
 		}
 		var txid types.Hash
 		copy(txid[:], txidBytes)
+		var assetID types.Hash
+		if ru.AssetID != "" {
+			aidBytes, err := hex.DecodeString(ru.AssetID)
+			if err != nil || len(aidBytes) != 32 {
+				continue
+			}
+			copy(assetID[:], aidBytes)
+		}
 		utxos[types.OutPoint{TxID: txid, Vout: ru.Vout}] = ledger.UTXOEntry{
 			Value:      ru.Value,
 			PubKey:     pub,
 			Height:     ru.Height,
 			IsCoinbase: ru.IsCoinbase,
+			AssetID:    assetID,
 		}
 	}
 	w.LoadExternalUTXOs(utxos)

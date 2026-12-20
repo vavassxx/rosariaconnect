@@ -21,10 +21,11 @@ import (
 const Scheme = "rosaria"
 
 const (
-	ActionConnect = "connect"
-	ActionPay     = "pay"
-	ActionChat    = "chat"
-	ActionSign    = "sign"
+	ActionConnect     = "connect"
+	ActionPay         = "pay"
+	ActionChat        = "chat"
+	ActionSign        = "sign"
+	ActionAssetCreate = "asset-create"
 )
 
 var (
@@ -35,20 +36,26 @@ var (
 
 // Request represents a parsed and validated rosaria:// deep-link request.
 type Request struct {
-	Action    string `json:"action"`
-	Name      string `json:"name,omitempty"`
-	RPC       string `json:"rpc,omitempty"`
-	Token     string `json:"token,omitempty"`
-	Relay     string `json:"relay,omitempty"`
-	Callback  string `json:"callback,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	To        string `json:"to,omitempty"`
-	Amount    string `json:"amount,omitempty"`
-	AssetID   string `json:"asset_id,omitempty"`
-	Fee       uint64 `json:"fee,omitempty"`
-	Memo      string `json:"memo,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Challenge string `json:"challenge,omitempty"`
+	Action        string `json:"action"`
+	Name          string `json:"name,omitempty"`
+	RPC           string `json:"rpc,omitempty"`
+	Token         string `json:"token,omitempty"`
+	Relay         string `json:"relay,omitempty"`
+	Callback      string `json:"callback,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+	To            string `json:"to,omitempty"`
+	Amount        string `json:"amount,omitempty"`
+	AssetID       string `json:"asset_id,omitempty"`
+	AssetName     string `json:"asset_name,omitempty"`
+	AssetSymbol   string `json:"asset_symbol,omitempty"`
+	AssetDecimals uint32 `json:"asset_decimals,omitempty"`
+	InitialSupply uint64 `json:"initial_supply,omitempty"`
+	MaxSupply     uint64 `json:"max_supply,omitempty"`
+	AssetNonce    uint64 `json:"asset_nonce,omitempty"`
+	Fee           uint64 `json:"fee,omitempty"`
+	Memo          string `json:"memo,omitempty"`
+	Text          string `json:"text,omitempty"`
+	Challenge     string `json:"challenge,omitempty"`
 }
 
 // Parse parses and validates a rosaria:// URI string.
@@ -94,6 +101,9 @@ func Parse(raw string) (Request, error) {
 		}
 		req.Amount = strings.TrimSpace(q.Get("amount"))
 		req.AssetID = strings.TrimSpace(q.Get("asset"))
+		if req.AssetID == "" {
+			req.AssetID = strings.TrimSpace(q.Get("asset_id"))
+		}
 		if req.AssetID != "" {
 			b, err := hex.DecodeString(req.AssetID)
 			if err != nil || len(b) != 32 {
@@ -125,6 +135,50 @@ func Parse(raw string) (Request, error) {
 		if req.Challenge == "" {
 			return Request{}, fmt.Errorf("%w: challenge is required", ErrInvalidParams)
 		}
+
+	case ActionAssetCreate:
+		req.Name = strings.TrimSpace(q.Get("name"))
+		req.AssetName = strings.TrimSpace(q.Get("asset_name"))
+		req.AssetSymbol = strings.TrimSpace(q.Get("symbol"))
+		if req.AssetName == "" || req.AssetSymbol == "" {
+			return Request{}, fmt.Errorf("%w: asset_name and symbol are required", ErrInvalidParams)
+		}
+		if dStr := strings.TrimSpace(q.Get("decimals")); dStr != "" {
+			d, err := strconv.ParseUint(dStr, 10, 32)
+			if err != nil || d > 12 {
+				return Request{}, fmt.Errorf("%w: invalid decimals (0..12)", ErrInvalidParams)
+			}
+			req.AssetDecimals = uint32(d)
+		}
+		if sStr := strings.TrimSpace(q.Get("supply")); sStr != "" {
+			s, err := strconv.ParseUint(sStr, 10, 64)
+			if err != nil {
+				return Request{}, fmt.Errorf("%w: invalid supply", ErrInvalidParams)
+			}
+			req.InitialSupply = s
+		}
+		if mStr := strings.TrimSpace(q.Get("max_supply")); mStr != "" {
+			m, err := strconv.ParseUint(mStr, 10, 64)
+			if err != nil {
+				return Request{}, fmt.Errorf("%w: invalid max_supply", ErrInvalidParams)
+			}
+			req.MaxSupply = m
+		}
+		if nStr := strings.TrimSpace(q.Get("nonce")); nStr != "" {
+			n, err := strconv.ParseUint(nStr, 10, 64)
+			if err != nil {
+				return Request{}, fmt.Errorf("%w: invalid nonce", ErrInvalidParams)
+			}
+			req.AssetNonce = n
+		}
+		if feeStr := strings.TrimSpace(q.Get("fee")); feeStr != "" {
+			f, err := strconv.ParseUint(feeStr, 10, 64)
+			if err != nil {
+				return Request{}, fmt.Errorf("%w: invalid fee", ErrInvalidParams)
+			}
+			req.Fee = f
+		}
+		req.Callback = strings.TrimSpace(q.Get("callback"))
 
 	default:
 		return Request{}, fmt.Errorf("%w: %q", ErrUnknownAction, action)
@@ -161,6 +215,20 @@ func (r Request) Build() string {
 		set("text", r.Text)
 	case ActionSign:
 		set("challenge", r.Challenge)
+		set("callback", r.Callback)
+	case ActionAssetCreate:
+		set("name", r.Name)
+		set("asset_name", r.AssetName)
+		set("symbol", r.AssetSymbol)
+		q.Set("decimals", strconv.FormatUint(uint64(r.AssetDecimals), 10))
+		q.Set("supply", strconv.FormatUint(r.InitialSupply, 10))
+		if r.MaxSupply > 0 {
+			q.Set("max_supply", strconv.FormatUint(r.MaxSupply, 10))
+		}
+		q.Set("nonce", strconv.FormatUint(r.AssetNonce, 10))
+		if r.Fee > 0 {
+			q.Set("fee", strconv.FormatUint(r.Fee, 10))
+		}
 		set("callback", r.Callback)
 	}
 	u := url.URL{Scheme: Scheme, Host: r.Action, RawQuery: q.Encode()}

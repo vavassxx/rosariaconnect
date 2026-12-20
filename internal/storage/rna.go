@@ -18,6 +18,13 @@ func (s *Store) GetAsset(id types.Hash) (ledger.AssetRecord, bool) {
 	return s.utxo.GetAsset(id)
 }
 
+// ListAssets returns all registered RNA assets currently in state.
+func (s *Store) ListAssets() []ledger.AssetRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.utxo.ListAssets()
+}
+
 type assetUndoItem struct {
 	AssetID types.Hash         `json:"asset_id"`
 	Existed bool               `json:"existed"`

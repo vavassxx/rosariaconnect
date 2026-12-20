@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -12,7 +13,7 @@ import (
 
 // AssetCreateMinRegFee is the mandatory consensus registration fee in RSRIA (devnet/regtest)
 // required for ASSET_CREATE on top of the normal transaction weight fee.
-const AssetCreateMinRegFee uint64 = 100 * types.Coin
+const AssetCreateMinRegFee uint64 = 15_000 * types.Coin
 
 var ErrInvalidAsset = errors.New("ledger: invalid RNA asset operation")
 
@@ -35,6 +36,18 @@ type AssetRecord struct {
 func (u *UTXOSet) GetAsset(id types.Hash) (AssetRecord, bool) {
 	r, ok := u.assets[id]
 	return r, ok
+}
+
+// ListAssets returns all registered RNA assets in deterministic AssetID order.
+func (u *UTXOSet) ListAssets() []AssetRecord {
+	out := make([]AssetRecord, 0, len(u.assets))
+	for _, r := range u.assets {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return bytes.Compare(out[i].AssetID[:], out[j].AssetID[:]) < 0
+	})
+	return out
 }
 
 // InsertAsset sets an AssetRecord in the state (used when restoring or rolling back).

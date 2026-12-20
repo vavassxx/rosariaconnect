@@ -170,6 +170,7 @@ object ActionConfirmSheet {
             "connect" -> Triple("Connect Service", svcName, "Swipe to Connect")
             "sign" -> Triple("Sign Login Challenge", svcName, "Swipe to Sign & Login")
             "pay" -> Triple("Confirm Payment", svcName, "Swipe to Pay")
+            "asset-create" -> Triple("Create RNA Token", svcName, "Swipe to Create Token")
             "chat" -> Triple("Open Encrypted Chat", "E2EE Messenger", "Swipe to Open Chat")
             else -> Triple("Rosaria Action", action, "Swipe to Confirm")
         }
@@ -216,6 +217,17 @@ object ActionConfirmSheet {
                 addRow("AMOUNT", if (asset.isBlank()) "$amtStr RSRIA" else "$amtStr (RNA ${asset.take(12)}...)")
                 addRow("NETWORK FEE", if (feeHint > 0L) "${Theme.formatRsria(feeHint)} (or exact min)" else "Auto (exact min by tx weight)")
                 addRow("MEMO", link.optString("memo"))
+                addRow("CALLBACK URL", callback)
+            }
+            "asset-create" -> {
+                addRow("TOKEN NAME", link.optString("asset_name"))
+                addRow("SYMBOL", link.optString("asset_symbol"))
+                addRow("DECIMALS", link.optInt("asset_decimals", 0).toString())
+                addRow("INITIAL SUPPLY (BASE)", link.optLong("initial_supply", 0L).toString())
+                val maxSup = link.optLong("max_supply", 0L)
+                addRow("MAX SUPPLY (BASE)", if (maxSup > 0L) maxSup.toString() else "Unlimited")
+                addRow("NONCE", link.optLong("asset_nonce", 0L).toString())
+                addRow("REGISTRATION FEE", "15,000 RSRIA + network weight fee")
                 addRow("CALLBACK URL", callback)
             }
             "chat" -> {
@@ -348,15 +360,23 @@ object ActionConfirmSheet {
             "pay" -> {
                 val to = link.optString("to")
                 val amtStr = link.optString("amount").ifBlank { "0" }
+                val assetId = link.optString("asset_id")
                 val memo = link.optString("memo")
                 repo.runAsync(
                     work = {
-                        val units = parseRsriaToBaseUnits(amtStr)
-                        if (units <= 0L) error("Payment amount must be > 0")
                         // 0 delegates exact weight-based min fee calculation to Go wallet core.
                         val fee = if (overrideFee > 0L) overrideFee else 0L
                         val doBroadcast = repo.rpcUrl.isNotBlank()
-                        val (txHex, txid) = repo.sendTransfer(to, units, fee, broadcast = doBroadcast)
+                        val (txHex, txid) = if (assetId.isNotBlank()) {
+                            val tok = repo.fetchAndTrackToken(assetId)
+                            val units = parseDecimalToUnits(amtStr, tok.decimals)
+                            if (units <= 0L) error("Token amount must be > 0")
+                            repo.sendAssetTransfer(assetId, to, units, fee, broadcast = doBroadcast)
+                        } else {
+                            val units = parseRsriaToBaseUnits(amtStr)
+                            if (units <= 0L) error("Payment amount must be > 0")
+                            repo.sendTransfer(to, units, fee, broadcast = doBroadcast)
+                        }
                         val broadcastNote = if (txid != null) "broadcasted to node" else "signed locally"
                         if (callback.isNotEmpty()) {
                             val receipt = JSONObject()
@@ -364,6 +384,7 @@ object ActionConfirmSheet {
                                 .put("tx_hex", txHex)
                                 .put("to", to)
                                 .put("amount", amtStr)
+                                .put("asset_id", assetId)
                                 .put("memo", memo)
                             repo.postCallback(callback, receipt)
                         }
@@ -377,6 +398,35 @@ object ActionConfirmSheet {
                 )
             }
 
+            "asset-create" -> {
+                val assetName = link.optString("asset_name")
+                val assetSymbol = link.optString("asset_symbol")
+                val decimals = link.optInt("asset_decimals", 0)
+                val initSupply = link.optLong("initial_supply", 0L)
+                val maxSupply = link.optLong("max_supply", 0L)
+                val nonce = link.optLong("asset_nonce", 0L)
+                val feeHint = link.optLong("fee", 0L)
+                repo.runAsync(
+                    work = {
+                        val doBroadcast = repo.rpcUrl.isNotBlank()
+                        val res = repo.createAsset(
+                            assetName, assetSymbol, decimals, initSupply, maxSupply, nonce,
+                            if (overrideFee > 0L) overrideFee else feeHint,
+                            broadcast = doBroadcast
+                        )
+                        if (callback.isNotEmpty()) {
+                            repo.postCallback(callback, res)
+                        }
+                        "Created RNA $assetSymbol (id ${res.optString("asset_id").take(12)}...)"
+                    },
+                    onSuccess = { msg ->
+                        repo.pendingLink = null
+                        onSuccess(msg, null)
+                    },
+                    onError = { onError(it.message ?: "Token creation failed") }
+                )
+            }
+
             "chat" -> {
                 onSuccess("Opening encrypted chat", 2)
             }
@@ -385,10 +435,12 @@ object ActionConfirmSheet {
         }
     }
 
-    private fun parseRsriaToBaseUnits(raw: String): Long {
+    private fun parseRsriaToBaseUnits(raw: String): Long = parseDecimalToUnits(raw, 12)
+
+    private fun parseDecimalToUnits(raw: String, decimals: Int): Long {
         val cleaned = raw.trim()
         if (cleaned.isEmpty()) return 0L
         val dec = BigDecimal(cleaned)
-        return dec.multiply(BigDecimal(1_000_000_000_000L)).toLong()
+        return dec.multiply(BigDecimal.TEN.pow(decimals.coerceIn(0, 12))).toLong()
     }
 }

@@ -138,3 +138,110 @@ func TestDemoWallAutoCallbackLoginAndSlots5x5(t *testing.T) {
 		t.Fatalf("expected jackpot wins, got %d / %d", len(wins), total)
 	}
 }
+
+func TestRosariaHomeRNACreateAndSwapFlow(t *testing.T) {
+	srv, err := newWallServer("http://127.0.0.1:1", "tok", types.NetworkTestnet, "")
+	if err != nil {
+		t.Fatalf("newWallServer: %v", err)
+	}
+	h := srv.routes()
+
+	// Guest login to get session token.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/guest", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("guest auth = %d", rec.Code)
+	}
+	var guest struct {
+		SessionToken string `json:"session_token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &guest)
+
+	// 1. Start RNA token creation -> verify 15,000 RSRIA reg fee and valid rosaria://asset-create URI.
+	createBody, _ := json.Marshal(map[string]any{
+		"name":           "Rosaria Gold",
+		"symbol":         "RGLD",
+		"decimals":       6,
+		"initial_supply": "10000",
+		"max_supply":     "50000",
+		"nonce":          42,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/rna/create/start", bytes.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer "+guest.SessionToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rna create start = %d: %s", rec.Code, rec.Body.String())
+	}
+	var cResp struct {
+		CreateID    string `json:"create_id"`
+		AssetID     string `json:"asset_id"`
+		RegFeeRSRIA uint64 `json:"reg_fee_rsria"`
+		CreateURI   string `json:"create_uri"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cResp); err != nil {
+		t.Fatalf("unmarshal create start: %v", err)
+	}
+	if cResp.RegFeeRSRIA != 15_000 || len(cResp.AssetID) != 64 {
+		t.Fatalf("unexpected reg_fee or asset_id: %+v", cResp)
+	}
+	parsedCreate, err := uri.Parse(cResp.CreateURI)
+	if err != nil || parsedCreate.Action != uri.ActionAssetCreate || parsedCreate.AssetSymbol != "RGLD" {
+		t.Fatalf("invalid create_uri %q: %v", cResp.CreateURI, err)
+	}
+
+	// 2. Seed an AMM pool directly and verify exact integer quote + swap callback.
+	srv.mu.Lock()
+	srv.swapPools[cResp.AssetID] = &swapPool{
+		AssetID:      cResp.AssetID,
+		Name:         "Rosaria Gold",
+		Symbol:       "RGLD",
+		Decimals:     6,
+		ReserveRSRIA: 100 * types.Coin,
+		ReserveAsset: 10_000 * 1_000_000,
+		FeeBps:       defaultSwapFeeBps,
+	}
+	srv.mu.Unlock()
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/swap/quote?asset_id="+cResp.AssetID+"&direction=rsria_to_rna&amount=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("swap quote = %d: %s", rec.Code, rec.Body.String())
+	}
+	var qResp struct {
+		AmountOut uint64 `json:"amount_out"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &qResp)
+	if qResp.AmountOut == 0 {
+		t.Fatalf("expected positive swap output")
+	}
+
+	swapBody, _ := json.Marshal(map[string]string{
+		"asset_id":  cResp.AssetID,
+		"direction": "rsria_to_rna",
+		"amount":    "1",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/swap/start", bytes.NewReader(swapBody))
+	req.Header.Set("Authorization", "Bearer "+guest.SessionToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("swap start = %d: %s", rec.Code, rec.Body.String())
+	}
+	var sResp struct {
+		SwapID string `json:"swap_id"`
+		PayURI string `json:"pay_uri"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sResp)
+	if err := validatePayURI(sResp.PayURI); err != nil {
+		t.Fatalf("invalid swap pay_uri %q: %v", sResp.PayURI, err)
+	}
+
+	txidHex := hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+	cbBody, _ := json.Marshal(map[string]string{"txid": txidHex})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/swap/callback?sid="+sResp.SwapID, bytes.NewReader(cbBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("swap callback = %d: %s", rec.Code, rec.Body.String())
+	}
+}

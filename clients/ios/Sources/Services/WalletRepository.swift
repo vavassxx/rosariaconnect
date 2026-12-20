@@ -10,6 +10,7 @@ final class WalletRepository: ObservableObject {
 
     @Published var isUnlocked = false
     @Published var summary: WalletSummary?
+    @Published var trackedTokens: [TrackedToken] = []
     @Published var inbox: [ChatMessage] = []
     @Published var logs: [String] = []
     @Published var pendingLink: RosariaLink?
@@ -264,6 +265,67 @@ final class WalletRepository: ObservableObject {
         return (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
     }
 
+    func trackedAssetIds() -> [String] {
+        let raw = UserDefaults.standard.string(forKey: "tracked_assets_csv") ?? ""
+        return Array(Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { $0.count == 64 })).sorted()
+    }
+
+    private func saveTrackedAssetIds(_ ids: [String]) {
+        UserDefaults.standard.set(Array(Set(ids)).sorted().joined(separator: ","), forKey: "tracked_assets_csv")
+    }
+
+    func removeTrackedToken(_ assetIdHex: String) {
+        let clean = assetIdHex.trimmingCharacters(in: .whitespaces).lowercased()
+        saveTrackedAssetIds(trackedAssetIds().filter { $0 != clean })
+        DispatchQueue.main.async {
+            self.trackedTokens.removeAll { $0.assetId.lowercased() == clean }
+        }
+    }
+
+    @discardableResult
+    func fetchAndTrackToken(_ assetIdHex: String) throws -> TrackedToken {
+        let pass = try requirePass()
+        let backup = try Data(contentsOf: walletFile)
+        let clean = assetIdHex.trimmingCharacters(in: .whitespaces).lowercased()
+        let raw = try callGo {
+            MobileFetchAssetBalanceJSON(backup, pass, clean, rpcUrl, rpcToken, chainDbFile().path, $0)
+        }
+        let d = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
+        let tok = TrackedToken(
+            assetId: d["asset_id"] as? String ?? clean,
+            name: d["name"] as? String ?? "Unknown",
+            symbol: d["symbol"] as? String ?? "RNA",
+            decimals: (d["decimals"] as? NSNumber)?.intValue ?? 0,
+            balance: (d["balance"] as? NSNumber)?.int64Value ?? 0,
+            formattedBalance: d["formatted_balance"] as? String ?? "0",
+            supply: (d["supply"] as? NSNumber)?.int64Value ?? 0,
+            maxSupply: (d["max_supply"] as? NSNumber)?.int64Value ?? 0,
+            authActive: (d["auth_active"] as? Bool) ?? false
+        )
+        var ids = trackedAssetIds()
+        if !ids.contains(tok.assetId.lowercased()) {
+            ids.append(tok.assetId.lowercased())
+            saveTrackedAssetIds(ids)
+        }
+        DispatchQueue.main.async {
+            self.trackedTokens.removeAll { $0.assetId.lowercased() == tok.assetId.lowercased() }
+            self.trackedTokens.append(tok)
+        }
+        addLog("Tracked RNA \(tok.symbol): \(tok.formattedBalance)")
+        return tok
+    }
+
+    func refreshTrackedTokens() {
+        let ids = trackedAssetIds()
+        var out: [TrackedToken] = []
+        for id in ids {
+            if let tok = try? fetchAndTrackToken(id) {
+                out.append(tok)
+            }
+        }
+        DispatchQueue.main.async { self.trackedTokens = out }
+    }
+
     func mineBlock() throws -> String {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
@@ -414,6 +476,12 @@ final class WalletRepository: ObservableObject {
             to: dict["to"] as? String ?? "",
             amount: dict["amount"] as? String ?? "",
             assetId: dict["asset_id"] as? String ?? "",
+            assetName: dict["asset_name"] as? String ?? "",
+            assetSymbol: dict["asset_symbol"] as? String ?? "",
+            assetDecimals: (dict["asset_decimals"] as? NSNumber)?.intValue ?? 0,
+            initialSupply: (dict["initial_supply"] as? NSNumber)?.int64Value ?? 0,
+            maxSupply: (dict["max_supply"] as? NSNumber)?.int64Value ?? 0,
+            assetNonce: (dict["asset_nonce"] as? NSNumber)?.int64Value ?? 0,
             fee: (dict["fee"] as? NSNumber)?.int64Value ?? 0,
             memo: dict["memo"] as? String ?? "",
             text: dict["text"] as? String ?? "",
@@ -468,18 +536,30 @@ final class WalletRepository: ObservableObject {
 
         case "pay":
             let amtDec = Decimal(string: link.amount.trimmingCharacters(in: .whitespaces)) ?? 0
-            let units = NSDecimalNumber(decimal: amtDec * Decimal(1_000_000_000_000)).int64Value
-            guard units > 0 else {
-                throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Amount must be > 0"])
-            }
             // 0 delegates exact weight-based network fee calculation to Go wallet core.
             let fee: Int64 = overrideFee > 0 ? overrideFee : (link.fee > 0 ? link.fee : 0)
             let txHex: String
-            if !rpcUrl.isEmpty {
-                txHex = try callGo { MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }
-            } else {
+            if !link.assetId.isEmpty {
+                let tok = try fetchAndTrackToken(link.assetId)
+                let scale = pow(Decimal(10), max(0, min(12, tok.decimals)))
+                let units = NSDecimalNumber(decimal: amtDec * scale).int64Value
+                guard units > 0 else {
+                    throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Token amount must be > 0"])
+                }
                 txHex = try callGo {
-                    MobileCreateTransferHex(backup, pass, link.to, units, fee, chainDbFile().path, $0)
+                    MobileCreateAssetTransferHex(backup, pass, link.assetId, link.to, units, fee, rpcUrl, rpcToken, chainDbFile().path, $0)
+                }
+            } else {
+                let units = NSDecimalNumber(decimal: amtDec * Decimal(1_000_000_000_000)).int64Value
+                guard units > 0 else {
+                    throw NSError(domain: "Rosaria", code: 400, userInfo: [NSLocalizedDescriptionKey: "Amount must be > 0"])
+                }
+                if !rpcUrl.isEmpty {
+                    txHex = try callGo { MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }
+                } else {
+                    txHex = try callGo {
+                        MobileCreateTransferHex(backup, pass, link.to, units, fee, chainDbFile().path, $0)
+                    }
                 }
             }
             var txid = ""
@@ -493,6 +573,7 @@ final class WalletRepository: ObservableObject {
                     "tx_hex": txHex,
                     "to": link.to,
                     "amount": link.amount,
+                    "asset_id": link.assetId,
                     "memo": link.memo,
                 ]
                 let data = try JSONSerialization.data(withJSONObject: obj)
@@ -501,8 +582,39 @@ final class WalletRepository: ObservableObject {
                 MobilePostCallbackJSON(link.callback, payload, &cbErr)
                 if let cbErr { throw cbErr }
             }
-            notifications.post(title: "Payment Confirmed", body: "\(link.amount) RSRIA sent")
+            notifications.post(title: "Payment Confirmed", body: "\(link.amount) sent")
             return txid.isEmpty ? "Payment signed" : "Paid (txid: \(txid.prefix(12))...)"
+
+        case "asset-create":
+            let fee: Int64 = overrideFee > 0 ? overrideFee : (link.fee > 0 ? link.fee : 0)
+            let raw = try callGo {
+                MobileCreateAssetJSON(
+                    backup, pass,
+                    link.assetName, link.assetSymbol,
+                    Int64(link.assetDecimals), link.initialSupply, link.maxSupply, link.assetNonce, fee,
+                    rpcUrl, rpcToken, chainDbFile().path, $0
+                )
+            }
+            var dict = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
+            if !rpcUrl.isEmpty, let txHex = dict["tx_hex"] as? String, !txHex.isEmpty {
+                let txid = try callGo { MobileRemoteSubmitTx(rpcUrl, rpcToken, txHex, $0) }
+                dict["txid"] = txid
+            }
+            if let aid = dict["asset_id"] as? String, aid.count == 64 {
+                var ids = trackedAssetIds()
+                if !ids.contains(aid.lowercased()) {
+                    ids.append(aid.lowercased())
+                    saveTrackedAssetIds(ids)
+                }
+            }
+            if !link.callback.isEmpty, let data = try? JSONSerialization.data(withJSONObject: dict),
+               let payload = String(data: data, encoding: .utf8) {
+                var cbErr: NSError?
+                MobilePostCallbackJSON(link.callback, payload, &cbErr)
+                if let cbErr { throw cbErr }
+            }
+            notifications.post(title: "RNA Token Created", body: "\(link.assetSymbol) submitted")
+            return "Created RNA \(link.assetSymbol)"
 
         case "chat":
             DispatchQueue.main.async {

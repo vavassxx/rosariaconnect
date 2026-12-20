@@ -29,11 +29,25 @@ import (
 
 // DaemonConfig stores persistent non-secret TUI/daemon preferences.
 type DaemonConfig struct {
-	RPCURL    string `json:"rpc_url"`
-	RPCToken  string `json:"rpc_token"`
-	Relay     string `json:"relay"`
-	ProMode   bool   `json:"pro_mode"`
-	NetworkID uint32 `json:"network_id"`
+	RPCURL        string   `json:"rpc_url"`
+	RPCToken      string   `json:"rpc_token"`
+	Relay         string   `json:"relay"`
+	ProMode       bool     `json:"pro_mode"`
+	NetworkID     uint32   `json:"network_id"`
+	TrackedAssets []string `json:"tracked_assets,omitempty"`
+}
+
+// TokenBalanceView represents a tracked RNA token and its live wallet balance.
+type TokenBalanceView struct {
+	AssetID          string `json:"asset_id"`
+	Name             string `json:"name"`
+	Symbol           string `json:"symbol"`
+	Decimals         uint32 `json:"decimals"`
+	Balance          uint64 `json:"balance"`
+	FormattedBalance string `json:"formatted_balance"`
+	Supply           uint64 `json:"supply"`
+	MaxSupply        uint64 `json:"max_supply"`
+	AuthActive       bool   `json:"auth_active"`
 }
 
 // Notification represents a persistent in-app and OS alert.
@@ -433,6 +447,58 @@ func (d *Daemon) dispatch(method string, raw json.RawMessage) (any, error) {
 		}
 		return uri.Parse(p.URI)
 
+	case "token_fetch":
+		var p struct {
+			AssetID string `json:"asset_id"`
+			Track   bool   `json:"track"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.fetchToken(p.AssetID, p.Track)
+
+	case "token_list":
+		return d.listTrackedTokens()
+
+	case "token_remove":
+		var p struct {
+			AssetID string `json:"asset_id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		d.removeTrackedToken(p.AssetID)
+		return map[string]bool{"ok": true}, nil
+
+	case "token_create":
+		var p struct {
+			Name          string `json:"name"`
+			Symbol        string `json:"symbol"`
+			Decimals      uint32 `json:"decimals"`
+			InitialSupply uint64 `json:"initial_supply"`
+			MaxSupply     uint64 `json:"max_supply"`
+			Nonce         uint64 `json:"nonce"`
+			Fee           uint64 `json:"fee"`
+			Broadcast     bool   `json:"broadcast"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.createToken(p.Name, p.Symbol, p.Decimals, p.InitialSupply, p.MaxSupply, p.Nonce, p.Fee, p.Broadcast)
+
+	case "token_send":
+		var p struct {
+			AssetID   string `json:"asset_id"`
+			To        string `json:"to"`
+			Amount    uint64 `json:"amount"`
+			Fee       uint64 `json:"fee"`
+			Broadcast bool   `json:"broadcast"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.sendToken(p.AssetID, p.To, p.Amount, p.Fee, p.Broadcast)
+
 	case "send_transfer":
 		var p struct {
 			To        string `json:"to"`
@@ -783,6 +849,192 @@ func (d *Daemon) burn(amount, fee uint64, memo string, broadcast bool) (map[stri
 		}
 		res["txid"] = txid
 		d.pushAlert("Burn Broadcast", "TXID: "+txid)
+	}
+	return res, nil
+}
+
+func (d *Daemon) fetchToken(assetIDHex string, track bool) (TokenBalanceView, error) {
+	aid, err := wallet.ParseAssetIDHex(assetIDHex)
+	if err != nil {
+		return TokenBalanceView{}, err
+	}
+	w, _, netID, err := d.requireWallet()
+	if err != nil {
+		return TokenBalanceView{}, err
+	}
+	if _, err := d.syncWalletState(w, netID); err != nil {
+		return TokenBalanceView{}, err
+	}
+	d.mu.Lock()
+	rpcURL, rpcTok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+
+	aidHex := hex.EncodeToString(aid[:])
+	view := TokenBalanceView{
+		AssetID: aidHex,
+		Balance: w.AssetBalance(aid),
+	}
+	if rpcURL != "" {
+		ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+		info, err := rosaria.NewClient(rpcURL, rpcTok).GetAsset(ctx, aidHex)
+		cancel()
+		if err != nil {
+			return TokenBalanceView{}, err
+		}
+		view.Name = info.Name
+		view.Symbol = info.Symbol
+		view.Decimals = info.Decimals
+		view.Supply = info.Supply
+		view.MaxSupply = info.MaxSupply
+		view.AuthActive = info.AuthActive
+	} else {
+		st, err := storage.OpenNetwork(d.dbPath(netID), netID)
+		if err != nil {
+			return TokenBalanceView{}, err
+		}
+		defer st.Close()
+		rec, ok := st.GetAsset(aid)
+		if !ok {
+			return TokenBalanceView{}, errors.New("asset not found")
+		}
+		view.Name = rec.Name
+		view.Symbol = rec.Symbol
+		view.Decimals = rec.Decimals
+		view.Supply = rec.Supply
+		view.MaxSupply = rec.MaxSupply
+		view.AuthActive = rec.AuthActive
+	}
+	view.FormattedBalance = wallet.FormatAssetAmount(view.Balance, view.Decimals)
+
+	if track {
+		d.mu.Lock()
+		found := false
+		for _, id := range d.cfg.TrackedAssets {
+			if id == aidHex {
+				found = true
+				break
+			}
+		}
+		if !found {
+			d.cfg.TrackedAssets = append(d.cfg.TrackedAssets, aidHex)
+			d.saveConfig()
+		}
+		d.mu.Unlock()
+	}
+	return view, nil
+}
+
+func (d *Daemon) listTrackedTokens() ([]TokenBalanceView, error) {
+	d.mu.Lock()
+	ids := append([]string(nil), d.cfg.TrackedAssets...)
+	d.mu.Unlock()
+	out := make([]TokenBalanceView, 0, len(ids))
+	for _, id := range ids {
+		if v, err := d.fetchToken(id, false); err == nil {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
+func (d *Daemon) removeTrackedToken(assetIDHex string) {
+	aid, err := wallet.ParseAssetIDHex(assetIDHex)
+	if err != nil {
+		return
+	}
+	target := hex.EncodeToString(aid[:])
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	kept := d.cfg.TrackedAssets[:0]
+	for _, id := range d.cfg.TrackedAssets {
+		if id != target {
+			kept = append(kept, id)
+		}
+	}
+	d.cfg.TrackedAssets = kept
+	d.saveConfig()
+}
+
+func (d *Daemon) createToken(name, symbol string, decimals uint32, initialSupply, maxSupply, nonce, fee uint64, broadcast bool) (map[string]any, error) {
+	w, _, netID, err := d.requireWallet()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := d.syncWalletState(w, netID); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	url, tok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	rate, minRate := wallet.FetchFeeRate(ctx, url, tok)
+	cancel()
+
+	tx, assetID, quote, err := w.CreateAsset(name, symbol, decimals, initialSupply, maxSupply, nonce, rate, minRate, fee)
+	if err != nil {
+		return nil, err
+	}
+	txHex := hex.EncodeToString(tx.MarshalCanonical())
+	aidHex := hex.EncodeToString(assetID[:])
+	txid := tx.TxID()
+	res := map[string]any{
+		"txid":     hex.EncodeToString(txid[:]),
+		"asset_id": aidHex,
+		"fee":      quote.Fee,
+		"weight":   quote.Weight,
+		"tx_hex":   txHex,
+	}
+	if broadcast && url != "" {
+		subID, err := rosaria.NewClient(url, tok).SubmitTransaction(context.Background(), txHex)
+		if err != nil {
+			return nil, err
+		}
+		res["txid"] = subID
+		d.pushAlert("RNA Token Created", symbol+" ("+aidHex[:12]+"...)")
+	}
+	return res, nil
+}
+
+func (d *Daemon) sendToken(assetIDHex, toHex string, amount, fee uint64, broadcast bool) (map[string]string, error) {
+	aid, err := wallet.ParseAssetIDHex(assetIDHex)
+	if err != nil {
+		return nil, err
+	}
+	toPub, err := crypto.ParsePubKeyHex(toHex)
+	if err != nil {
+		return nil, err
+	}
+	w, _, netID, err := d.requireWallet()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := d.syncWalletState(w, netID); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	url, tok := d.cfg.RPCURL, d.cfg.RPCToken
+	d.mu.Unlock()
+	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	rate, minRate := wallet.FetchFeeRate(ctx, url, tok)
+	cancel()
+
+	tx, quote, err := w.CreateAssetTransfer(aid, toPub, amount, rate, minRate, fee)
+	if err != nil {
+		return nil, err
+	}
+	txHex := hex.EncodeToString(tx.MarshalCanonical())
+	res := map[string]string{
+		"tx_hex": txHex,
+		"fee":    fmt.Sprintf("%d", quote.Fee),
+		"weight": fmt.Sprintf("%d", quote.Weight),
+	}
+	if broadcast && url != "" {
+		txid, err := rosaria.NewClient(url, tok).SubmitTransaction(context.Background(), txHex)
+		if err != nil {
+			return nil, err
+		}
+		res["txid"] = txid
+		d.pushAlert("RNA Transfer Broadcast", "TXID: "+txid)
 	}
 	return res, nil
 }

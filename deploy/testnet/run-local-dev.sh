@@ -80,6 +80,7 @@ done
   --rpc "$PUBLIC_RPC" \
   --token "$RPC_TOKEN" \
   --tip-pubkey "$MINER_PUB" \
+  --house-key-file "$KEY_FILE" \
   >"$DATA_DIR/web.log" 2>&1 &
 PIDS+=($!)
 

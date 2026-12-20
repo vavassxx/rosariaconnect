@@ -25,9 +25,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/types"
 	"github.com/vavassxx/rosariaconnect/internal/uri"
+	"github.com/vavassxx/rosariaconnect/internal/wallet"
 	rosaria "github.com/vavassxx/rosariaconnect/sdk/go"
 )
 
@@ -129,17 +132,22 @@ type wallServer struct {
 	rpcToken  string
 	networkID uint32
 	tipPubKey string
+	housePriv *secp256k1.PrivateKey
 
-	mu            sync.Mutex
-	nextID        uint64
-	posts         []wallPost
-	challenges    map[string]time.Time
-	sessions      map[string]sessionInfo
-	pendingAuths  map[string]*pendingAuth
-	pendingDeps   map[string]*pendingDeposit
-	creditedTxIDs map[string]bool
-	chipBalances  map[string]int64
-	spinNonces    map[string]uint64
+	mu             sync.Mutex
+	nextID         uint64
+	posts          []wallPost
+	challenges     map[string]time.Time
+	sessions       map[string]sessionInfo
+	pendingAuths   map[string]*pendingAuth
+	pendingDeps    map[string]*pendingDeposit
+	pendingCreates map[string]*pendingAssetCreate
+	pendingSwaps   map[string]*swapOrder
+	swapPools      map[string]*swapPool
+	recentSwaps    []swapOrder
+	creditedTxIDs  map[string]bool
+	chipBalances   map[string]int64
+	spinNonces     map[string]uint64
 }
 
 func newWallServer(rpcURL, token string, networkID uint32, tipPubKey string) (*wallServer, error) {
@@ -156,18 +164,21 @@ func newWallServer(rpcURL, token string, networkID uint32, tipPubKey string) (*w
 		networkID = types.NetworkTestnet
 	}
 	s := &wallServer{
-		client:        rosaria.NewClient(rpcURL, token),
-		rpcURL:        rpcURL,
-		rpcToken:      token,
-		networkID:     networkID,
-		tipPubKey:     tipPubKey,
-		challenges:    make(map[string]time.Time),
-		sessions:      make(map[string]sessionInfo),
-		pendingAuths:  make(map[string]*pendingAuth),
-		pendingDeps:   make(map[string]*pendingDeposit),
-		creditedTxIDs: make(map[string]bool),
-		chipBalances:  make(map[string]int64),
-		spinNonces:    make(map[string]uint64),
+		client:         rosaria.NewClient(rpcURL, token),
+		rpcURL:         rpcURL,
+		rpcToken:       token,
+		networkID:      networkID,
+		tipPubKey:      tipPubKey,
+		challenges:     make(map[string]time.Time),
+		sessions:       make(map[string]sessionInfo),
+		pendingAuths:   make(map[string]*pendingAuth),
+		pendingDeps:    make(map[string]*pendingDeposit),
+		pendingCreates: make(map[string]*pendingAssetCreate),
+		pendingSwaps:   make(map[string]*swapOrder),
+		swapPools:      make(map[string]*swapPool),
+		creditedTxIDs:  make(map[string]bool),
+		chipBalances:   make(map[string]int64),
+		spinNonces:     make(map[string]uint64),
 	}
 	s.posts = []wallPost{
 		{
@@ -175,7 +186,7 @@ func newWallServer(rpcURL, token string, networkID uint32, tipPubKey string) (*w
 			AuthorPub: tipPubKey,
 			Callsign:  "Genesis Cat #0001",
 			Sticker:   "⛏️",
-			Text:      "Добро пожаловать на Rosaria Wall & 5x5 Arcade! Жми «Подключить и войти» — кошелёк откроет экран со свайпом и сам авторизует тебя без копипасты.",
+			Text:      "Добро пожаловать в Rosaria Home! Подключай кошелёк в один тап, выпускай свои RNA-токены (15 000 RSRIA), свапай RSRIA ⇄ RNA, пиши на стене и крути 5x5 Arcade.",
 			Gold:      true,
 			CreatedAt: time.Now().Unix(),
 		},
@@ -204,6 +215,7 @@ func (s *wallServer) routes() http.Handler {
 	mux.HandleFunc("POST /api/slots/deposit/callback", s.handleSlotsDepositCallback)
 	mux.HandleFunc("GET /api/slots/deposit/poll", s.handleSlotsDepositPoll)
 	mux.HandleFunc("POST /api/slots/spin", s.handleSlotsSpin)
+	s.registerRNASwapRoutes(mux)
 	return mux
 }
 
@@ -267,7 +279,7 @@ func (s *wallServer) queryNode(ctx context.Context) nodeSnapshot {
 func (s *wallServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snap := s.queryNode(r.Context())
 	q := url.Values{}
-	q.Set("name", "Rosaria Wall & 5x5 Arcade")
+	q.Set("name", "Rosaria Home")
 	q.Set("rpc", s.rpcURL)
 	if s.rpcToken != "" {
 		q.Set("token", s.rpcToken)
@@ -275,8 +287,10 @@ func (s *wallServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	q.Set("scope", "sign")
 	connectURI := "rosaria://connect?" + q.Encode()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node":        snap,
-		"connect_uri": connectURI,
+		"node":              snap,
+		"connect_uri":       connectURI,
+		"asset_reg_fee":     ledger.AssetCreateMinRegFee / types.Coin,
+		"house_live_payout": s.housePriv != nil,
 	})
 }
 
@@ -552,13 +566,36 @@ func (s *wallServer) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	var balance uint64
 	var utxoCount int
+	assetBalances := make(map[string]uint64)
 	cctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if utxos, err := s.client.GetUTXO(cctx, sess.PubKey); err == nil {
-		utxoCount = len(utxos)
 		for _, u := range utxos {
-			balance += u.Value
+			if u.AssetID == "" {
+				utxoCount++
+				balance += u.Value
+			} else {
+				assetBalances[strings.ToLower(u.AssetID)] += u.Value
+			}
 		}
+	}
+	assetMeta := make(map[string]rosaria.AssetInfo)
+	if list, err := s.client.ListAssets(cctx); err == nil {
+		for _, a := range list {
+			assetMeta[strings.ToLower(a.AssetID)] = a
+		}
+	}
+	assetsView := make([]map[string]any, 0, len(assetBalances))
+	for aid, val := range assetBalances {
+		meta := assetMeta[aid]
+		assetsView = append(assetsView, map[string]any{
+			"asset_id":          aid,
+			"name":              meta.Name,
+			"symbol":            meta.Symbol,
+			"decimals":          meta.Decimals,
+			"balance":           val,
+			"formatted_balance": wallet.FormatAssetAmount(val, meta.Decimals),
+		})
 	}
 	s.mu.Lock()
 	chips := s.chipBalances[sess.PubKey]
@@ -569,6 +606,7 @@ func (s *wallServer) handleMe(w http.ResponseWriter, r *http.Request) {
 		"demo_key":   sess.DemoKey,
 		"balance":    balance,
 		"utxo_count": utxoCount,
+		"assets":     assetsView,
 		"chips":      chips,
 	})
 }
@@ -1112,13 +1150,28 @@ func main() {
 	rpcURL := flag.String("rpc", "http://127.0.0.1:19778", "RosariaConnect Core API endpoint")
 	token := flag.String("token", "", "optional Core API Bearer token")
 	netID := flag.Uint("network", uint(types.NetworkTestnet), "network_id (1=mainnet, 2=devnet, 3=regtest)")
-	tipPub := flag.String("tip-pubkey", "", "optional 33-byte compressed pubkey hex for VIP tip jar / slots house")
+	tipPub := flag.String("tip-pubkey", "", "optional 33-byte compressed pubkey hex for VIP tip jar / slots / swap house")
+	houseKeyFile := flag.String("house-key-file", "", "optional rosariad keygen JSON file for live devnet Swap L1 counter-payouts")
 	flag.Parse()
 
-	srv, err := newWallServer(*rpcURL, *token, uint32(*netID), *tipPub)
+	var housePriv *secp256k1.PrivateKey
+	effectiveTipPub := *tipPub
+	if strings.TrimSpace(*houseKeyFile) != "" {
+		priv, pubHex, err := loadHouseKeyFile(*houseKeyFile)
+		if err != nil {
+			log.Fatalf("load house-key-file: %v", err)
+		}
+		housePriv = priv
+		if effectiveTipPub == "" {
+			effectiveTipPub = pubHex
+		}
+	}
+
+	srv, err := newWallServer(*rpcURL, *token, uint32(*netID), effectiveTipPub)
 	if err != nil {
 		log.Fatalf("init demo_wall: %v", err)
 	}
+	srv.housePriv = housePriv
 	if err := validatePayURI(srv.buildBoostURI(1)); err != nil {
 		log.Fatalf("invalid pay uri: %v", err)
 	}
@@ -1128,7 +1181,7 @@ func main() {
 		Handler:           srv.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Printf("Rosaria Wall & 5x5 Arcade running on http://%s (Core API: %s)", *listen, *rpcURL)
+	log.Printf("Rosaria Home running on http://%s (Core API: %s, liveSwapPayout=%v)", *listen, *rpcURL, housePriv != nil)
 	log.Printf("House / Tip Jar PubKey: %s", srv.tipPubKey)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

@@ -72,13 +72,14 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 	privA, pubA, _ := crypto.GenerateKey()
 	privB, pubB, _ := crypto.GenerateKey()
 
-	// Seed genesis with 200 RSRIA so we can afford the 100 RSRIA registration fee.
+	// Seed genesis with 20,000 RSRIA so we can afford the 15,000 RSRIA registration fee.
+	genBalance := uint64(20_000) * types.Coin
 	cb := types.Tx{
 		Version:   types.CurrentSchemaVersion,
 		NetworkID: types.NetworkRegtest,
 		Type:      types.TxTypeCoinbase,
 		Inputs:    []types.TxInput{{Signature: []byte("rna-gen")}},
-		Outputs:   []types.TxOutput{{Value: 200 * types.Coin, RecipientPubKey: pubA[:]}},
+		Outputs:   []types.TxOutput{{Value: genBalance, RecipientPubKey: pubA[:]}},
 	}
 	gen := types.Block{
 		Header: types.BlockHeader{
@@ -92,7 +93,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		Transactions: []types.Tx{cb},
 	}
 	dbPath := filepath.Join(t.TempDir(), "rna.db")
-	st, err := Open(dbPath, types.NetworkRegtest, gen, 200*types.Coin)
+	st, err := Open(dbPath, types.NetworkRegtest, gen, genBalance)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -110,14 +111,14 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 
 	genOP := types.OutPoint{TxID: cb.TxID(), Vout: 0}
 
-	// 1. Reject ASSET_CREATE if registration fee is below AssetCreateMinRegFee + weight.
+	// 1. Reject ASSET_CREATE if registration fee is below AssetCreateMinRegFee (15,000 RSRIA) + weight.
 	lowFeeTx := types.Tx{
 		Version:   types.CurrentSchemaVersion,
 		NetworkID: types.NetworkRegtest,
 		Type:      types.TxTypeAssetCreate,
 		Inputs:    []types.TxInput{{PrevOut: genOP, PubKey: pubA[:]}},
 		Outputs: []types.TxOutput{
-			{Value: 199 * types.Coin, RecipientPubKey: pubA[:]},
+			{Value: genBalance - 100*types.Coin, RecipientPubKey: pubA[:]},
 			{Value: 1000, RecipientPubKey: pubA[:], AssetID: assetID},
 		},
 		Payload: createPayload,
@@ -127,7 +128,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		t.Fatalf("expected ASSET_CREATE with low fee to be rejected")
 	}
 
-	// 2. Valid ASSET_CREATE with >= 100 RSRIA + weight fee.
+	// 2. Valid ASSET_CREATE with >= 15,000 RSRIA + weight fee.
 	regFee := ledger.AssetCreateMinRegFee + 2000 // > weight
 	createTx := types.Tx{
 		Version:   types.CurrentSchemaVersion,
@@ -135,7 +136,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		Type:      types.TxTypeAssetCreate,
 		Inputs:    []types.TxInput{{PrevOut: genOP, PubKey: pubA[:]}},
 		Outputs: []types.TxOutput{
-			{Value: 200*types.Coin - regFee, RecipientPubKey: pubA[:]},
+			{Value: genBalance - regFee, RecipientPubKey: pubA[:]},
 			{Value: 1000, RecipientPubKey: pubA[:], AssetID: assetID},
 		},
 		Payload: createPayload,
@@ -163,7 +164,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 			{PrevOut: assetOP, PubKey: pubA[:]},
 		},
 		Outputs: []types.TxOutput{
-			{Value: 200*types.Coin - regFee - 1000, RecipientPubKey: pubA[:]},
+			{Value: genBalance - regFee - 1000, RecipientPubKey: pubA[:]},
 			{Value: 1001, RecipientPubKey: pubB[:], AssetID: assetID}, // inflated by 1!
 		},
 	}
@@ -181,7 +182,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 			{PrevOut: assetOP, PubKey: pubA[:]},
 		},
 		Outputs: []types.TxOutput{
-			{Value: 200*types.Coin - regFee - 1000, RecipientPubKey: pubA[:]},
+			{Value: genBalance - regFee - 1000, RecipientPubKey: pubA[:]},
 			{Value: 400, RecipientPubKey: pubB[:], AssetID: assetID},
 			{Value: 600, RecipientPubKey: pubA[:], AssetID: assetID},
 		},
@@ -199,7 +200,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		NetworkID: types.NetworkRegtest,
 		Type:      types.TxTypeAssetAuthTransfer,
 		Inputs:    []types.TxInput{{PrevOut: rsriaOP2, PubKey: pubA[:]}},
-		Outputs:   []types.TxOutput{{Value: 200*types.Coin - regFee - 2000, RecipientPubKey: pubB[:]}},
+		Outputs:   []types.TxOutput{{Value: genBalance - regFee - 2000, RecipientPubKey: pubB[:]}},
 		Payload:   types.AssetAuthTransferPayload{AssetID: assetID, NewIssuerPubKey: pubB[:]}.MarshalCanonical(),
 	}
 	signTxInputs(t, &authXferTx, privA)
@@ -215,7 +216,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		Type:      types.TxTypeAssetMint,
 		Inputs:    []types.TxInput{{PrevOut: rsriaB, PubKey: pubB[:]}},
 		Outputs: []types.TxOutput{
-			{Value: 200*types.Coin - regFee - 3000, RecipientPubKey: pubB[:]},
+			{Value: genBalance - regFee - 3000, RecipientPubKey: pubB[:]},
 			{Value: 500, RecipientPubKey: pubB[:], AssetID: assetID},
 		},
 		Payload: types.AssetMintPayload{AssetID: assetID, Amount: 500}.MarshalCanonical(),
@@ -238,7 +239,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 			{PrevOut: assetB, PubKey: pubB[:]},
 		},
 		Outputs: []types.TxOutput{
-			{Value: 200*types.Coin - regFee - 4000, RecipientPubKey: pubB[:]},
+			{Value: genBalance - regFee - 4000, RecipientPubKey: pubB[:]},
 			{Value: 200, AssetID: assetID}, // empty RecipientPubKey => burned
 			{Value: 300, RecipientPubKey: pubB[:], AssetID: assetID},
 		},
@@ -251,7 +252,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 		NetworkID: types.NetworkRegtest,
 		Type:      types.TxTypeAssetAuthRevoke,
 		Inputs:    []types.TxInput{{PrevOut: rsriaB3, PubKey: pubB[:]}},
-		Outputs:   []types.TxOutput{{Value: 200*types.Coin - regFee - 5000, RecipientPubKey: pubB[:]}},
+		Outputs:   []types.TxOutput{{Value: genBalance - regFee - 5000, RecipientPubKey: pubB[:]}},
 		Payload:   types.AssetAuthRevokePayload{AssetID: assetID}.MarshalCanonical(),
 	}
 	signTxInputs(t, &revokeTx, privB)
@@ -263,7 +264,7 @@ func TestRNALifecyclePersistenceAndGuards(t *testing.T) {
 	_ = st.Close()
 
 	// 6. Reopen SQLite store and verify asset state persisted cleanly.
-	reopened, err := Open(dbPath, types.NetworkRegtest, gen, 200*types.Coin)
+	reopened, err := Open(dbPath, types.NetworkRegtest, gen, genBalance)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

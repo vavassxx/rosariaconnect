@@ -877,6 +877,171 @@ func hydrateWalletFromRemote(w *wallet.Wallet, rpcURL, rpcToken string) error {
 	return w.SyncFromRPC(ctx, rpcURL, rpcToken)
 }
 
+func syncWalletMobile(w *wallet.Wallet, rpcURL, rpcToken, chainDBPath string) (uint64, uint64, error) {
+	if strings.TrimSpace(rpcURL) != "" {
+		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil {
+			return 0, 0, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rate, minRate := wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
+		cancel()
+		return rate, minRate, nil
+	}
+	if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+		return w.Sync(st, nil)
+	}); err != nil {
+		return 0, 0, err
+	}
+	return 0, 0, nil
+}
+
+// FetchAssetBalanceJSON fetches on-chain RNA asset metadata by assetIDHex along with the
+// wallet's current balance for that token (from remote Core API or local chain DB).
+func FetchAssetBalanceJSON(backupJSON []byte, passphrase, assetIDHex, rpcURL, rpcToken, chainDBPath string) (string, error) {
+	aid, err := wallet.ParseAssetIDHex(assetIDHex)
+	if err != nil {
+		return "", err
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	if _, _, err := syncWalletMobile(w, rpcURL, rpcToken, chainDBPath); err != nil {
+		return "", err
+	}
+	bal := w.AssetBalance(aid)
+
+	var name, symbol, creatorPub, issuerPub string
+	var decimals uint32
+	var supply, maxSupply, createdHeight uint64
+	var authActive bool
+
+	if strings.TrimSpace(rpcURL) != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		info, err := rosaria.NewClient(rpcURL, rpcToken).GetAsset(ctx, hex.EncodeToString(aid[:]))
+		cancel()
+		if err != nil {
+			return "", err
+		}
+		name, symbol, decimals = info.Name, info.Symbol, info.Decimals
+		supply, maxSupply, authActive = info.Supply, info.MaxSupply, info.AuthActive
+		creatorPub, issuerPub, createdHeight = info.CreatorPubKey, info.IssuerPubKey, info.CreatedHeight
+	} else {
+		var found bool
+		if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+			rec, ok := st.GetAsset(aid)
+			if !ok {
+				return nil
+			}
+			found = true
+			name, symbol, decimals = rec.Name, rec.Symbol, rec.Decimals
+			supply, maxSupply, authActive = rec.Supply, rec.MaxSupply, rec.AuthActive
+			creatorPub = hex.EncodeToString(rec.CreatorPubKey[:])
+			issuerPub = hex.EncodeToString(rec.IssuerPubKey[:])
+			createdHeight = rec.CreatedHeight
+			return nil
+		}); err != nil {
+			return "", err
+		}
+		if !found {
+			return "", errors.New("mobile: asset not found on chain")
+		}
+	}
+
+	b, err := json.Marshal(map[string]any{
+		"asset_id":          hex.EncodeToString(aid[:]),
+		"name":              name,
+		"symbol":            symbol,
+		"decimals":          decimals,
+		"supply":            supply,
+		"max_supply":        maxSupply,
+		"auth_active":       authActive,
+		"creator_pub":       creatorPub,
+		"issuer_pub":        issuerPub,
+		"created_height":    createdHeight,
+		"balance":           bal,
+		"formatted_balance": wallet.FormatAssetAmount(bal, decimals),
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CreateAssetJSON builds and signs an ASSET_CREATE transaction (requiring 15,000 RSRIA + weight fee).
+func CreateAssetJSON(
+	backupJSON []byte,
+	passphrase, name, symbol string,
+	decimals, initialSupply, maxSupply, nonce, fee int64,
+	rpcURL, rpcToken, chainDBPath string,
+) (string, error) {
+	if decimals < 0 || decimals > types.MaxAssetDecimals || initialSupply < 0 || maxSupply < 0 || nonce < 0 || fee < 0 {
+		return "", errors.New("mobile: invalid RNA asset creation parameters")
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	rate, minRate, err := syncWalletMobile(w, rpcURL, rpcToken, chainDBPath)
+	if err != nil {
+		return "", err
+	}
+	tx, assetID, quote, err := w.CreateAsset(
+		name, symbol, uint32(decimals),
+		uint64(initialSupply), uint64(maxSupply), uint64(nonce),
+		rate, minRate, uint64(fee),
+	)
+	if err != nil {
+		return "", err
+	}
+	txid := tx.TxID()
+	b, err := json.Marshal(map[string]any{
+		"txid":     hex.EncodeToString(txid[:]),
+		"asset_id": hex.EncodeToString(assetID[:]),
+		"fee":      quote.Fee,
+		"min_fee":  quote.MinFee,
+		"weight":   quote.Weight,
+		"tx_hex":   hex.EncodeToString(tx.MarshalCanonical()),
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CreateAssetTransferHex builds and signs a TRANSFER transaction for a specific RNA assetIDHex.
+func CreateAssetTransferHex(
+	backupJSON []byte,
+	passphrase, assetIDHex, toPubHex string,
+	amount, fee int64,
+	rpcURL, rpcToken, chainDBPath string,
+) (string, error) {
+	if amount <= 0 || fee < 0 {
+		return "", errors.New("mobile: invalid asset transfer amount or fee")
+	}
+	aid, err := wallet.ParseAssetIDHex(assetIDHex)
+	if err != nil {
+		return "", err
+	}
+	toPub, err := crypto.ParsePubKeyHex(toPubHex)
+	if err != nil {
+		return "", err
+	}
+	w, err := wallet.RestoreBackup(backupJSON, passphrase)
+	if err != nil {
+		return "", err
+	}
+	rate, minRate, err := syncWalletMobile(w, rpcURL, rpcToken, chainDBPath)
+	if err != nil {
+		return "", err
+	}
+	tx, _, err := w.CreateAssetTransfer(aid, toPub, uint64(amount), rate, minRate, uint64(fee))
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(tx.MarshalCanonical()), nil
+}
+
 // MessengerPubKey returns the 33-byte compressed public key used by the off-chain E2EE messenger.
 func MessengerPubKey(backupJSON []byte, passphrase string) (string, error) {
 	w, err := wallet.RestoreBackup(backupJSON, passphrase)

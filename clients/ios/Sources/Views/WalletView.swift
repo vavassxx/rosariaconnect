@@ -4,6 +4,7 @@ struct WalletView: View {
     @EnvironmentObject var repo: WalletRepository
     @State private var toAddr = ""
     @State private var amount = ""
+    @State private var tokenIdInput = ""
     @State private var autoFee = true
     @State private var feeText = ""
     @State private var feeHint = "Auto calculates exact network min by tx weight & UTXOs."
@@ -51,17 +52,76 @@ struct WalletView: View {
                             DispatchQueue.global(qos: .userInitiated).async {
                                 do {
                                     try repo.syncLocal()
-                                    DispatchQueue.main.async { resultText = "Synced local chain" }
+                                    repo.refreshTrackedTokens()
+                                    DispatchQueue.main.async { resultText = "Synced balance & RNA tokens" }
                                 } catch {
                                     DispatchQueue.main.async { resultText = error.localizedDescription }
                                 }
                             }
                         } label: {
-                            Label("Sync Local Chain", systemImage: "arrow.triangle.2.circlepath")
+                            Label("Sync Balance & Tokens", systemImage: "arrow.triangle.2.circlepath")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                         .tint(Theme.accent)
+                    }
+
+                    GlassCard {
+                        Text("RNA Tokens")
+                            .font(.headline)
+                            .foregroundColor(Theme.textPrimary)
+                        Text("Paste a 64-char RNA Asset ID to fetch token metadata and balance.")
+                            .font(.caption2)
+                            .foregroundColor(Theme.textSecondary)
+                        TextField("Token Asset ID (64 hex)", text: $tokenIdInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                        Button("Add / Fetch Token") {
+                            let id = tokenIdInput.trimmingCharacters(in: .whitespaces)
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                do {
+                                    let tok = try repo.fetchAndTrackToken(id)
+                                    DispatchQueue.main.async {
+                                        tokenIdInput = ""
+                                        resultText = "Added \(tok.symbol): \(tok.formattedBalance)"
+                                    }
+                                } catch {
+                                    DispatchQueue.main.async { resultText = error.localizedDescription }
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.accent)
+                        .frame(maxWidth: .infinity)
+
+                        ForEach(repo.trackedTokens) { tok in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("\(tok.formattedBalance) \(tok.symbol)")
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(Theme.textPrimary)
+                                    Spacer()
+                                    Button("Remove") { repo.removeTrackedToken(tok.assetId) }
+                                        .font(.caption)
+                                        .foregroundColor(Theme.danger)
+                                }
+                                Text("\(tok.name) • decimals=\(tok.decimals)")
+                                    .font(.caption2)
+                                    .foregroundColor(Theme.textSecondary)
+                                Text(tok.assetId)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundColor(Theme.accent)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .onTapGesture {
+                                        Theme.copy(tok.assetId)
+                                        resultText = "Copied Asset ID"
+                                    }
+                            }
+                            .padding(10)
+                            .background(Theme.bg)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
                     }
 
                     GlassCard {

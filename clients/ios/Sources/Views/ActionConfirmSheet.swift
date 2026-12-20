@@ -90,6 +90,7 @@ struct ActionConfirmSheet: View {
         case "connect": return ("Connect Service", "link.circle.fill", "Swipe to Connect")
         case "sign": return ("Sign Login Challenge", "signature", "Swipe to Sign & Login")
         case "pay": return ("Confirm Payment", "arrow.up.circle.fill", "Swipe to Pay")
+        case "asset-create": return ("Create RNA Token", "sparkles.rectangle.stack.fill", "Swipe to Create Token")
         case "chat": return ("Open Encrypted Chat", "lock.message.fill", "Swipe to Open Chat")
         default: return ("Confirm Action", "checkmark.shield.fill", "Swipe to Confirm")
         }
@@ -132,6 +133,15 @@ struct ActionConfirmSheet: View {
                                         customFeeText = String(link.fee)
                                     }
                                 }
+                        }
+                        if link.action == "asset-create" {
+                            detailRow("TOKEN NAME", link.assetName)
+                            detailRow("SYMBOL", link.assetSymbol)
+                            detailRow("DECIMALS", String(link.assetDecimals))
+                            detailRow("INITIAL SUPPLY (BASE)", String(link.initialSupply))
+                            detailRow("MAX SUPPLY (BASE)", link.maxSupply > 0 ? String(link.maxSupply) : "Unlimited")
+                            detailRow("NONCE", String(link.assetNonce))
+                            detailRow("REGISTRATION FEE", "15,000 RSRIA + network weight fee")
                         }
                         if !link.memo.isEmpty { detailRow("MEMO", link.memo) }
                         if !link.challenge.isEmpty { detailRow("CHALLENGE", link.challenge) }

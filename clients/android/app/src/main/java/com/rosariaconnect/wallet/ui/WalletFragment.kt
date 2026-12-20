@@ -11,12 +11,13 @@ import android.widget.Toast
 import androidx.fragment.app.Fragment
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.rosariaconnect.wallet.MainActivity
+import com.rosariaconnect.wallet.data.TrackedToken
 import com.rosariaconnect.wallet.data.WalletRepository
 import com.rosariaconnect.wallet.data.WalletSummary
 import com.rosariaconnect.wallet.ui.Theme.dp
 
 /**
- * Primary Wallet tab: Balance, Address, Sync, Send (TRANSFER) and Burn (BURN).
+ * Primary Wallet tab: Balance, Address, Sync, RNA Tokens, Send (TRANSFER) and Burn (BURN).
  */
 class WalletFragment : Fragment() {
 
@@ -25,6 +26,7 @@ class WalletFragment : Fragment() {
     private lateinit var metaView: TextView
     private lateinit var addressView: TextView
     private lateinit var txResultView: TextView
+    private lateinit var tokensContainer: LinearLayout
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         val ctx = requireContext()
@@ -56,14 +58,53 @@ class WalletFragment : Fragment() {
             setPadding(0, 0, 0, ctx.dp(4))
         })
         heroBox.addView(addressView)
-        heroBox.addView(Theme.secondaryButton(ctx, "Sync Local Chain", Theme.Primary) {
+        heroBox.addView(Theme.secondaryButton(ctx, "Sync Balance & Tokens", Theme.Primary) {
             repo.runAsync(
-                work = { repo.syncLocal() },
-                onSuccess = { renderSummary(it); Toast.makeText(ctx, "Synced", Toast.LENGTH_SHORT).show() },
+                work = {
+                    val sum = repo.syncLocal()
+                    val toks = repo.refreshTrackedTokens()
+                    sum to toks
+                },
+                onSuccess = { (sum, toks) ->
+                    renderSummary(sum)
+                    renderTokens(toks)
+                    Toast.makeText(ctx, "Synced", Toast.LENGTH_SHORT).show()
+                },
                 onError = { Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show() }
             )
         }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(10) })
         root.addView(heroCard)
+
+        // RNA Tokens Card (fetch & track by Asset ID)
+        val (tokCard, tokBox) = Theme.sectionCard(ctx)
+        tokBox.addView(Theme.heading(ctx, "RNA Tokens"))
+        tokBox.addView(
+            Theme.caption(ctx, "Paste a 64-char RNA Asset ID to fetch its metadata and live balance.", Theme.TextMuted, 11f)
+                .apply { setPadding(0, 0, 0, ctx.dp(6)) }
+        )
+        val (assetTil, assetEdit) = Theme.inputField(ctx, "Token Asset ID (64 hex chars)")
+        tokBox.addView(assetTil)
+        tokBox.addView(Theme.secondaryButton(ctx, "Add / Fetch Token", Theme.Primary) {
+            val id = assetEdit.text?.toString().orEmpty().trim()
+            if (id.length != 64) {
+                return@secondaryButton Toast.makeText(ctx, "Asset ID must be 64 hex chars", Toast.LENGTH_SHORT).show()
+            }
+            repo.runAsync(
+                work = { repo.fetchAndTrackToken(id) },
+                onSuccess = { tok ->
+                    assetEdit.setText("")
+                    renderTokens(repo.cachedTokens)
+                    Toast.makeText(ctx, "Added ${tok.symbol}: ${tok.formattedBalance}", Toast.LENGTH_SHORT).show()
+                },
+                onError = { Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show() }
+            )
+        })
+        tokensContainer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, ctx.dp(8), 0, 0)
+        }
+        tokBox.addView(tokensContainer)
+        root.addView(tokCard)
 
         // Send Transfer Card
         val (sendCard, sendBox) = Theme.sectionCard(ctx)
@@ -194,6 +235,7 @@ class WalletFragment : Fragment() {
         root.addView(txResultView)
 
         repo.cachedSummary?.let { renderSummary(it) }
+        renderTokens(repo.cachedTokens)
         return scroll
     }
 
@@ -201,5 +243,27 @@ class WalletFragment : Fragment() {
         balanceView.text = Theme.formatRsria(s.balance)
         metaView.text = "${repo.networkLabel(s.networkId)} • ${s.utxoCount} UTXOs"
         addressView.text = s.address
+    }
+
+    private fun renderTokens(tokens: List<TrackedToken>) {
+        val ctx = context ?: return
+        tokensContainer.removeAllViews()
+        if (tokens.isEmpty()) {
+            tokensContainer.addView(Theme.caption(ctx, "No tracked RNA tokens yet.", Theme.TextMuted, 12f))
+            return
+        }
+        for (t in tokens) {
+            val (itemCard, box) = Theme.sectionCard(ctx, alt = true)
+            box.addView(Theme.heading(ctx, "${t.formattedBalance} ${t.symbol}", 16f))
+            box.addView(Theme.caption(ctx, "${t.name} • decimals=${t.decimals}", Theme.TextSecondary, 12f))
+            box.addView(Theme.monoBadge(ctx, t.assetId).apply {
+                setOnClickListener { Theme.copyToClipboard(ctx, "Asset ID", t.assetId) }
+            })
+            box.addView(Theme.secondaryButton(ctx, "Remove", Theme.Danger) {
+                repo.removeTrackedToken(t.assetId)
+                renderTokens(repo.cachedTokens)
+            }.apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(6) })
+            tokensContainer.addView(itemCard)
+        }
     }
 }

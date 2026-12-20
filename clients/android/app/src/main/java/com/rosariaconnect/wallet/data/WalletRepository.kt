@@ -30,6 +30,18 @@ data class ChatMessage(
     val receivedAt: Long
 )
 
+data class TrackedToken(
+    val assetId: String,
+    val name: String,
+    val symbol: String,
+    val decimals: Int,
+    val balance: Long,
+    val formattedBalance: String,
+    val supply: Long,
+    val maxSupply: Long,
+    val authActive: Boolean
+)
+
 /**
  * Single repository mediating between Android UI fragments and the pure-Go Mobile AAR.
  */
@@ -54,6 +66,7 @@ class WalletRepository(private val ctx: Context) {
         private const val KEY_NODE_NAT = "node_enable_nat"
         private const val KEY_NODE_PRUNE = "node_prune_keep"
         private const val KEY_MINER_THREADS = "miner_threads"
+        private const val KEY_TRACKED_ASSETS = "tracked_assets_csv"
     }
 
     private val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -69,6 +82,24 @@ class WalletRepository(private val ctx: Context) {
 
     var cachedSummary: WalletSummary? = null
         private set
+
+    var cachedTokens: List<TrackedToken> = emptyList()
+        private set
+
+    fun trackedAssetIds(): List<String> {
+        val raw = prefs.getString(KEY_TRACKED_ASSETS, "") ?: ""
+        return raw.split(",").map { it.trim().lowercase() }.filter { it.length == 64 }.distinct()
+    }
+
+    private fun saveTrackedAssetIds(ids: List<String>) {
+        prefs.edit().putString(KEY_TRACKED_ASSETS, ids.distinct().joinToString(",")).apply()
+    }
+
+    fun removeTrackedToken(assetIdHex: String) {
+        val clean = assetIdHex.trim().lowercase()
+        saveTrackedAssetIds(trackedAssetIds().filter { it != clean })
+        cachedTokens = cachedTokens.filter { it.assetId.lowercase() != clean }
+    }
 
     val walletFile: File
         get() = File(ctx.filesDir, "wallet.json")
@@ -306,6 +337,125 @@ class WalletRepository(private val ctx: Context) {
             chainDbFile().absolutePath
         )
         return JSONObject(raw)
+    }
+
+    fun fetchAndTrackToken(assetIdHex: String): TrackedToken {
+        val pass = requirePass()
+        val clean = assetIdHex.trim().lowercase()
+        val obj = JSONObject(
+            Mobile.fetchAssetBalanceJSON(
+                walletFile.readBytes(),
+                pass,
+                clean,
+                rpcUrl,
+                rpcToken,
+                chainDbFile().absolutePath
+            )
+        )
+        val tok = TrackedToken(
+            assetId = obj.optString("asset_id", clean),
+            name = obj.optString("name", "Unknown"),
+            symbol = obj.optString("symbol", "RNA"),
+            decimals = obj.optInt("decimals", 0),
+            balance = obj.optLong("balance", 0L),
+            formattedBalance = obj.optString("formatted_balance", "0"),
+            supply = obj.optLong("supply", 0L),
+            maxSupply = obj.optLong("max_supply", 0L),
+            authActive = obj.optBoolean("auth_active", false)
+        )
+        val ids = trackedAssetIds().toMutableList()
+        if (!ids.contains(tok.assetId.lowercase())) {
+            ids.add(tok.assetId.lowercase())
+            saveTrackedAssetIds(ids)
+        }
+        cachedTokens = cachedTokens.filter { !it.assetId.equals(tok.assetId, ignoreCase = true) } + tok
+        addLog("Tracked RNA ${tok.symbol}: ${tok.formattedBalance}")
+        return tok
+    }
+
+    fun refreshTrackedTokens(): List<TrackedToken> {
+        val ids = trackedAssetIds()
+        if (ids.isEmpty()) {
+            cachedTokens = emptyList()
+            return emptyList()
+        }
+        val out = ArrayList<TrackedToken>(ids.size)
+        for (id in ids) {
+            try {
+                out.add(fetchAndTrackToken(id))
+            } catch (_: Throwable) {
+            }
+        }
+        cachedTokens = out
+        return out
+    }
+
+    fun createAsset(
+        name: String,
+        symbol: String,
+        decimals: Int,
+        initialSupply: Long,
+        maxSupply: Long,
+        nonce: Long,
+        feeBase: Long,
+        broadcast: Boolean
+    ): JSONObject {
+        val pass = requirePass()
+        val obj = JSONObject(
+            Mobile.createAssetJSON(
+                walletFile.readBytes(),
+                pass,
+                name.trim(),
+                symbol.trim(),
+                decimals.toLong(),
+                initialSupply,
+                maxSupply,
+                nonce,
+                feeBase,
+                rpcUrl,
+                rpcToken,
+                chainDbFile().absolutePath
+            )
+        )
+        val txHex = obj.optString("tx_hex")
+        if (broadcast && rpcUrl.isNotBlank() && txHex.isNotBlank()) {
+            val txid = Mobile.remoteSubmitTx(rpcUrl, rpcToken, txHex)
+            obj.put("txid", txid)
+            addLog("Broadcast ASSET_CREATE ${symbol.trim()} txid=$txid")
+            notifications.post("RNA Token Created", "${symbol.trim()} submitted to network")
+        }
+        val assetId = obj.optString("asset_id")
+        if (assetId.length == 64) {
+            val ids = trackedAssetIds().toMutableList()
+            if (!ids.contains(assetId.lowercase())) {
+                ids.add(assetId.lowercase())
+                saveTrackedAssetIds(ids)
+            }
+        }
+        return obj
+    }
+
+    fun sendAssetTransfer(assetIdHex: String, toPubHex: String, amountBase: Long, feeBase: Long, broadcast: Boolean): Pair<String, String?> {
+        val pass = requirePass()
+        Mobile.validateAddress(toPubHex.trim())
+        val txHex = Mobile.createAssetTransferHex(
+            walletFile.readBytes(),
+            pass,
+            assetIdHex.trim(),
+            toPubHex.trim(),
+            amountBase,
+            feeBase,
+            rpcUrl,
+            rpcToken,
+            chainDbFile().absolutePath
+        )
+        var txid: String? = null
+        if (broadcast && rpcUrl.isNotBlank()) {
+            txid = Mobile.remoteSubmitTx(rpcUrl, rpcToken, txHex)
+            addLog("Broadcast RNA TRANSFER txid=$txid")
+            notifications.post("Token Sent", "TXID: ${txid.take(14)}...")
+        }
+        return txHex to txid
     }
 
     fun mineBlock(): JSONObject {

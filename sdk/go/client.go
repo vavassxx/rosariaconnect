@@ -40,6 +40,22 @@ type UTXO struct {
 	Value      uint64 `json:"value"`
 	Height     uint64 `json:"height"`
 	IsCoinbase bool   `json:"is_coinbase"`
+	AssetID    string `json:"asset_id,omitempty"`
+}
+
+// AssetInfo represents an on-chain Rosaria Native Asset (RNA) record.
+type AssetInfo struct {
+	AssetID       string `json:"asset_id"`
+	CreatorPubKey string `json:"creator_pub"`
+	IssuerPubKey  string `json:"issuer_pub"`
+	Name          string `json:"name"`
+	Symbol        string `json:"symbol"`
+	Decimals      uint32 `json:"decimals"`
+	Supply        uint64 `json:"supply"`
+	MaxSupply     uint64 `json:"max_supply"`
+	AuthActive    bool   `json:"auth_active"`
+	MetadataHash  string `json:"metadata_hash,omitempty"`
+	CreatedHeight uint64 `json:"created_height"`
 }
 
 // NewClient creates a Client for either an http(s):// URL or a unix:///path/to.sock address.
@@ -140,6 +156,20 @@ func (c *Client) GetUTXO(ctx context.Context, pubkeyHex string) ([]UTXO, error) 
 	}
 	err := c.call(ctx, "GetUTXO", map[string]any{"pubkey": pubkeyHex}, &out)
 	return out.UTXOs, err
+}
+
+func (c *Client) GetAsset(ctx context.Context, assetIDHex string) (AssetInfo, error) {
+	var out AssetInfo
+	err := c.call(ctx, "GetAsset", map[string]any{"asset_id": assetIDHex}, &out)
+	return out, err
+}
+
+func (c *Client) ListAssets(ctx context.Context) ([]AssetInfo, error) {
+	var out struct {
+		Assets []AssetInfo `json:"assets"`
+	}
+	err := c.call(ctx, "ListAssets", nil, &out)
+	return out.Assets, err
 }
 
 func (c *Client) SubmitTransaction(ctx context.Context, txHex string) (string, error) {

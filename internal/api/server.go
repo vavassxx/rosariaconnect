@@ -20,6 +20,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
+	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/mempool"
 	"github.com/vavassxx/rosariaconnect/internal/p2p"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
@@ -437,15 +438,46 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *RPCError
 		list := s.store.ListUTXOsForPubKey(pub)
 		out := make([]map[string]any, 0, len(list))
 		for _, u := range list {
-			out = append(out, map[string]any{
+			item := map[string]any{
 				"txid":        hex.EncodeToString(u.OutPoint.TxID[:]),
 				"vout":        u.OutPoint.Vout,
 				"value":       u.Entry.Value,
 				"height":      u.Entry.Height,
 				"is_coinbase": u.Entry.IsCoinbase,
-			})
+			}
+			if u.Entry.AssetID != (types.Hash{}) {
+				item["asset_id"] = hex.EncodeToString(u.Entry.AssetID[:])
+			}
+			out = append(out, item)
 		}
 		return map[string]any{"utxos": out}, nil
+
+	case "GetAsset":
+		var p struct {
+			AssetID string `json:"asset_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		rawID, err := hex.DecodeString(strings.TrimSpace(p.AssetID))
+		if err != nil || len(rawID) != 32 {
+			return nil, &RPCError{Code: -32602, Message: "invalid 32-byte asset_id"}
+		}
+		var id types.Hash
+		copy(id[:], rawID)
+		rec, ok := s.store.GetAsset(id)
+		if !ok {
+			return nil, &RPCError{Code: -32004, Message: "asset not found"}
+		}
+		return assetRecordToMap(rec), nil
+
+	case "ListAssets":
+		list := s.store.ListAssets()
+		out := make([]map[string]any, 0, len(list))
+		for _, rec := range list {
+			out = append(out, assetRecordToMap(rec))
+		}
+		return map[string]any{"assets": out}, nil
 
 	case "EstimateFee":
 		var p struct {
@@ -595,6 +627,25 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP rosaria_process_resident_memory_bytes Go runtime memory obtained from OS\n# TYPE rosaria_process_resident_memory_bytes gauge\nrosaria_process_resident_memory_bytes %d\n", ms.Sys)
 	fmt.Fprintf(w, "# HELP rosaria_process_goroutines Current number of goroutines\n# TYPE rosaria_process_goroutines gauge\nrosaria_process_goroutines %d\n", runtime.NumGoroutine())
 	fmt.Fprintf(w, "# HELP rosaria_uptime_seconds Node API uptime in seconds\n# TYPE rosaria_uptime_seconds counter\nrosaria_uptime_seconds %d.%03d\n", uptime/time.Second, (uptime%time.Second)/time.Millisecond)
+}
+
+func assetRecordToMap(r ledger.AssetRecord) map[string]any {
+	m := map[string]any{
+		"asset_id":       hex.EncodeToString(r.AssetID[:]),
+		"creator_pub":    hex.EncodeToString(r.CreatorPubKey[:]),
+		"issuer_pub":     hex.EncodeToString(r.IssuerPubKey[:]),
+		"name":           r.Name,
+		"symbol":         r.Symbol,
+		"decimals":       r.Decimals,
+		"supply":         r.Supply,
+		"max_supply":     r.MaxSupply,
+		"auth_active":    r.AuthActive,
+		"created_height": r.CreatedHeight,
+	}
+	if len(r.MetadataHash) > 0 {
+		m["metadata_hash"] = hex.EncodeToString(r.MetadataHash)
+	}
+	return m
 }
 
 func isLoopbackAddr(addr string) bool {

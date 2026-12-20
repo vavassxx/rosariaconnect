@@ -23,6 +23,19 @@ struct AppNotification: Identifiable {
     var unread: Bool = true
 }
 
+struct TrackedToken: Identifiable {
+    var id: String { assetId }
+    let assetId: String
+    let name: String
+    let symbol: String
+    let decimals: Int
+    let balance: Int64
+    let formattedBalance: String
+    let supply: Int64
+    let maxSupply: Int64
+    let authActive: Bool
+}
+
 struct RosariaLink: Identifiable {
     let id = UUID()
     let action: String
@@ -35,6 +48,12 @@ struct RosariaLink: Identifiable {
     let to: String
     let amount: String
     let assetId: String
+    let assetName: String
+    let assetSymbol: String
+    let assetDecimals: Int
+    let initialSupply: Int64
+    let maxSupply: Int64
+    let assetNonce: Int64
     let fee: Int64
     let memo: String
     let text: String
