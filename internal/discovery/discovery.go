@@ -106,7 +106,7 @@ func (p LANProvider) Discover(ctx context.Context, networkID uint32) ([]NodeEndp
 	found := make(map[string]NodeEndpoint)
 	buf := make([]byte, 2048)
 	for {
-		sz, _, err := pc.ReadFrom(buf)
+		sz, srcAddr, err := pc.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -120,6 +120,7 @@ func (p LANProvider) Discover(ctx context.Context, networkID uint32) ([]NodeEndp
 		if networkID != 0 && ep.NetworkID != networkID {
 			continue
 		}
+		ep = normalizeEndpointWithSource(ep, srcAddr)
 		key := endpointKey(ep)
 		prev, exists := found[key]
 		if !exists || ep.RPCURL != "" && prev.RPCURL == "" || ep.TipHeight > prev.TipHeight {
@@ -183,6 +184,31 @@ func DiscoverAll(ctx context.Context, networkID uint32, providers ...Provider) [
 		return out[i].RPCURL < out[j].RPCURL
 	})
 	return out
+}
+
+func normalizeEndpointWithSource(ep NodeEndpoint, src net.Addr) NodeEndpoint {
+	udpAddr, ok := src.(*net.UDPAddr)
+	if !ok || udpAddr == nil {
+		return ep
+	}
+	v4 := udpAddr.IP.To4()
+	if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() {
+		return ep
+	}
+	srcIP := v4.String()
+	if strings.HasPrefix(ep.P2PAddr, "/ip4/") {
+		rest := strings.TrimPrefix(ep.P2PAddr, "/ip4/")
+		if _, tail, ok := strings.Cut(rest, "/"); ok {
+			ep.P2PAddr = "/ip4/" + srcIP + "/" + tail
+		}
+	}
+	if strings.HasPrefix(ep.RPCURL, "http://") {
+		hostPort := strings.TrimPrefix(ep.RPCURL, "http://")
+		if _, port, err := net.SplitHostPort(hostPort); err == nil && port != "" {
+			ep.RPCURL = "http://" + srcIP + ":" + port
+		}
+	}
+	return ep
 }
 
 func endpointKey(ep NodeEndpoint) string {

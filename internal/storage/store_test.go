@@ -9,6 +9,7 @@ import (
 
 	"github.com/vavassxx/rosariaconnect/internal/crypto"
 	"github.com/vavassxx/rosariaconnect/internal/daa"
+	"github.com/vavassxx/rosariaconnect/internal/economics"
 	"github.com/vavassxx/rosariaconnect/internal/ledger"
 	"github.com/vavassxx/rosariaconnect/internal/pow"
 	"github.com/vavassxx/rosariaconnect/internal/types"
@@ -452,5 +453,51 @@ func TestPruneOldBlocksPreservesUTXOAndStateHash(t *testing.T) {
 	}
 	if st.StateHash() != wantState || st.UTXOCount() != wantCount {
 		t.Fatalf("state hash or UTXO count changed after pruning")
+	}
+}
+
+func TestReorgWithDecayingSubsidyCurve(t *testing.T) {
+	_, alicePub, _ := crypto.GenerateKey()
+	_, bobPub, _ := crypto.GenerateKey()
+
+	cb0 := makeCoinbaseTx(types.NetworkTestnet, 0, alicePub, economics.BlockSubsidy(types.NetworkTestnet, 0))
+	genesis := makeTestBlock(types.NetworkTestnet, 0, types.Hash{}, []types.Tx{cb0})
+
+	st, err := OpenWithOptions(filepath.Join(t.TempDir(), "reorg-subsidy.db"), types.NetworkTestnet, genesis, ledger.RegtestBlockReward, Options{
+		PoWFunc: pow.HashSHA256d,
+		SubsidyFn: func(h uint64) uint64 {
+			return economics.BlockSubsidy(types.NetworkTestnet, h)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer st.Close()
+
+	// Branch A: 3 blocks with decaying per-height subsidy.
+	prevA := genesis.Header.Hash()
+	for h := uint64(1); h <= 3; h++ {
+		sub := economics.BlockSubsidy(types.NetworkTestnet, h)
+		cb := makeCoinbaseTx(types.NetworkTestnet, h, alicePub, sub)
+		b := makeTestBlock(types.NetworkTestnet, h, prevA, []types.Tx{cb})
+		if err := st.ApplyBlock(&b, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("ApplyBlock A%d: %v", h, err)
+		}
+		prevA = b.Header.Hash()
+	}
+
+	// Branch B: 5 blocks from genesis with decaying per-height subsidy -> triggers multi-block reorg.
+	prevB := genesis.Header.Hash()
+	for h := uint64(1); h <= 5; h++ {
+		sub := economics.BlockSubsidy(types.NetworkTestnet, h)
+		cb := makeCoinbaseTx(types.NetworkTestnet, h, bobPub, sub)
+		b := makeTestBlock(types.NetworkTestnet, h, prevB, []types.Tx{cb})
+		if err := st.ApplyBlock(&b, ledger.RegtestBlockReward); err != nil {
+			t.Fatalf("ApplyBlock B%d (reorg with decaying subsidy): %v", h, err)
+		}
+		prevB = b.Header.Hash()
+	}
+	if h, hash := st.Tip(); h != 5 || hash != prevB {
+		t.Fatalf("expected reorg to branch B tip 5, got (%d, %x)", h, hash)
 	}
 }

@@ -103,6 +103,7 @@ class NetworkFragment : Fragment() {
                 }
             )
         }
+        lateinit var bootEdit: com.google.android.material.textfield.TextInputEditText
         val discoverBtn = Theme.primaryButton(ctx, "Auto-Discover Nodes") {
             nodeStatusView.text = "Scanning LAN for live nodes (2.5s)..."
             repo.runAsync(
@@ -122,6 +123,7 @@ class NetworkFragment : Fragment() {
                     }
                     if (bestP2P.isNotBlank()) {
                         repo.nodeBootstrap = bestP2P
+                        bootEdit.setText(bestP2P)
                     }
                     nodeStatusView.text =
                         "Found ${arr.length()} node(s) — selected best:\n" +
@@ -151,7 +153,8 @@ class NetworkFragment : Fragment() {
         val (relTil, relEdit) = Theme.inputField(ctx, "Relay Listen Multiaddr", initial = repo.nodeListenRelay)
         val (rpcListenTil, rpcListenEdit) = Theme.inputField(ctx, "Core API Listen (empty = off)", initial = repo.nodeListenRPC)
         val (rpcTokTil, rpcTokEdit) = Theme.inputField(ctx, "Core API Token (auto if empty on 0.0.0.0)", initial = repo.nodeRPCToken)
-        val (bootTil, bootEdit) = Theme.inputField(ctx, "Bootstrap Multiaddr(s) (optional)", initial = repo.nodeBootstrap)
+        val (bootTil, bootField) = Theme.inputField(ctx, "Bootstrap Multiaddr(s) (optional)", initial = repo.nodeBootstrap)
+        bootEdit = bootField
         val (pruneTil, pruneEdit) = Theme.inputField(ctx, "Prune Keep Blocks (0 = archive)", initial = repo.nodePruneKeep.toString(), numeric = true)
         val lanSwitch = SwitchMaterial(ctx).apply {
             text = "LAN 192.168.x.x Auto-Discovery (UDP :19779)"

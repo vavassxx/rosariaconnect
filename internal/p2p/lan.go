@@ -35,10 +35,10 @@ func (n *Node) startLANDiscovery() {
 	go func() {
 		buf := make([]byte, 2048)
 		sem := make(chan struct{}, lanMaxConcurrentDial)
-		recentDial := make(map[peer.ID]time.Time)
+		recentDial := make(map[string]time.Time)
 
 		for {
-			sz, _, err := pc.ReadFrom(buf)
+			sz, srcAddr, err := pc.ReadFrom(buf)
 			if err != nil {
 				if n.ctx.Err() != nil {
 					return
@@ -49,7 +49,7 @@ func (n *Node) startLANDiscovery() {
 			if !ok || ep.NetworkID != n.cfg.NetworkID || ep.P2PAddr == "" {
 				continue
 			}
-			maddrStr := ep.P2PAddr
+			maddrStr := rewriteMultiaddrWithSourceIP(ep.P2PAddr, srcAddr)
 			ma, err := multiaddr.NewMultiaddr(maddrStr)
 			if err != nil {
 				continue
@@ -65,10 +65,10 @@ func (n *Node) startLANDiscovery() {
 			if len(recentDial) >= 256 {
 				clear(recentDial)
 			}
-			if last, ok := recentDial[info.ID]; ok && now.Sub(last) < lanDialCooldown {
+			if last, ok := recentDial[maddrStr]; ok && now.Sub(last) < lanDialCooldown {
 				continue
 			}
-			recentDial[info.ID] = now
+			recentDial[maddrStr] = now
 
 			select {
 			case sem <- struct{}{}:
@@ -87,51 +87,75 @@ func (n *Node) startLANDiscovery() {
 	n.startLANBroadcaster()
 }
 
-func lanBroadcastTargets(port int) []*net.UDPAddr {
+// rewriteMultiaddrWithSourceIP replaces the /ip4/<ip> component with the actual UDP sender IP
+// when available, avoiding unreachable Docker/bridge IPs advertised by multi-homed hosts.
+func rewriteMultiaddrWithSourceIP(maddr string, src net.Addr) string {
+	udpAddr, ok := src.(*net.UDPAddr)
+	if !ok || udpAddr == nil {
+		return maddr
+	}
+	v4 := udpAddr.IP.To4()
+	if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() {
+		return maddr
+	}
+	if !strings.HasPrefix(maddr, "/ip4/") {
+		return maddr
+	}
+	rest := strings.TrimPrefix(maddr, "/ip4/")
+	_, tail, ok := strings.Cut(rest, "/")
+	if !ok {
+		return maddr
+	}
+	return "/ip4/" + v4.String() + "/" + tail
+}
+
+type lanInterfaceTarget struct {
+	localIP string
+	bcast   *net.UDPAddr
+}
+
+func lanInterfaceTargets(port int) []lanInterfaceTarget {
+	var out []lanInterfaceTarget
 	seen := make(map[string]struct{})
-	var targets []*net.UDPAddr
-	add := func(ip net.IP) {
-		v4 := ip.To4()
-		if v4 == nil {
-			return
-		}
-		s := v4.String()
-		if _, ok := seen[s]; ok {
-			return
-		}
-		seen[s] = struct{}{}
-		targets = append(targets, &net.UDPAddr{IP: v4, Port: port})
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
 	}
-	if ifaces, err := net.Interfaces(); err == nil {
-		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagBroadcast == 0 || iface.Flags&net.FlagLoopback != 0 {
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagBroadcast == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
 				continue
 			}
-			addrs, err := iface.Addrs()
-			if err != nil {
+			v4 := ipNet.IP.To4()
+			if v4 == nil || !v4.IsPrivate() || len(ipNet.Mask) != 4 {
 				continue
 			}
-			for _, a := range addrs {
-				ipNet, ok := a.(*net.IPNet)
-				if !ok {
-					continue
-				}
-				v4 := ipNet.IP.To4()
-				if v4 == nil || !v4.IsPrivate() || len(ipNet.Mask) != 4 {
-					continue
-				}
-				bcast := net.IPv4(
-					v4[0]|^ipNet.Mask[0],
-					v4[1]|^ipNet.Mask[1],
-					v4[2]|^ipNet.Mask[2],
-					v4[3]|^ipNet.Mask[3],
-				)
-				add(bcast)
+			bcast := net.IPv4(
+				v4[0]|^ipNet.Mask[0],
+				v4[1]|^ipNet.Mask[1],
+				v4[2]|^ipNet.Mask[2],
+				v4[3]|^ipNet.Mask[3],
+			)
+			key := v4.String() + "->" + bcast.String()
+			if _, ok := seen[key]; ok {
+				continue
 			}
+			seen[key] = struct{}{}
+			out = append(out, lanInterfaceTarget{
+				localIP: v4.String(),
+				bcast:   &net.UDPAddr{IP: bcast, Port: port},
+			})
 		}
 	}
-	add(net.IPv4bcast)
-	return targets
+	return out
 }
 
 func (n *Node) startLANBroadcaster() {
@@ -147,7 +171,13 @@ func (n *Node) startLANBroadcaster() {
 
 		sendBeacon := func() {
 			tipH, _ := n.store.Tip()
-			targets := lanBroadcastTargets(lanDiscoveryPort)
+			ifaceTargets := lanInterfaceTargets(lanDiscoveryPort)
+			bcastByIP := make(map[string][]*net.UDPAddr, len(ifaceTargets))
+			for _, t := range ifaceTargets {
+				bcastByIP[t.localIP] = append(bcastByIP[t.localIP], t.bcast)
+			}
+			globalBcast := &net.UDPAddr{IP: net.IPv4bcast, Port: lanDiscoveryPort}
+
 			for _, a := range n.Addrs() {
 				ipStr, ok := privateIPv4FromMultiaddr(a)
 				if !ok {
@@ -163,8 +193,14 @@ func (n *Node) startLANBroadcaster() {
 					ep.RPCURL = fmt.Sprintf("http://%s:%d", ipStr, n.cfg.AdvertiseRPCPort)
 				}
 				payload := []byte(discovery.EncodeLANBeacon(ep))
-				for _, dst := range targets {
-					_, _ = pc.WriteTo(payload, dst)
+				// Only advertise each interface's IP on its own subnet broadcast so
+				// Docker/VPN bridge IPs are never advertised into Wi-Fi LANs.
+				if dsts := bcastByIP[ipStr]; len(dsts) > 0 {
+					for _, dst := range dsts {
+						_, _ = pc.WriteTo(payload, dst)
+					}
+				} else {
+					_, _ = pc.WriteTo(payload, globalBcast)
 				}
 			}
 		}

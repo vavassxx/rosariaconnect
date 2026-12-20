@@ -468,7 +468,11 @@ func (s *Store) reorgTo(newTip *types.Block, newTipHash types.Hash, newTipWork *
 		if err != nil {
 			return err
 		}
-		if err := staged.ApplyBlock(&item.blk, s.networkID, blockReward); err != nil {
+		reward := blockReward
+		if s.subsidyFn != nil {
+			reward = s.subsidyFn(item.blk.Header.Height)
+		}
+		if err := staged.ApplyBlock(&item.blk, s.networkID, reward); err != nil {
 			return fmt.Errorf("reorg connect height %d: %w", item.blk.Header.Height, err)
 		}
 		if err := connectBlockTx(tx, &item.blk, item.hash, item.work, undoData, svcUndoData, assetUndoData, staged); err != nil {

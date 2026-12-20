@@ -275,7 +275,9 @@ func (n *Node) handleStream(s network.Stream) {
 	_ = s.SetReadDeadline(time.Now().Add(streamTimeout))
 	msgType, payload, err := readFrame(s)
 	if err != nil {
-		n.penalize(pid, 20)
+		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, network.ErrReset) {
+			n.penalize(pid, 10)
+		}
 		return
 	}
 
@@ -393,10 +395,9 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 		n.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(n.ctx, 15*time.Second)
-	defer cancel()
-
-	s, err := n.host.NewStream(ctx, pid, n.proto)
+	statusCtx, statusCancel := context.WithTimeout(n.ctx, streamTimeout)
+	s, err := n.host.NewStream(statusCtx, pid, n.proto)
+	statusCancel()
 	if err != nil {
 		return
 	}
@@ -422,20 +423,26 @@ func (n *Node) syncWithPeer(pid peer.ID) {
 
 	localH, _ := n.store.Tip()
 	fromH := localH + 1
-	if peerHeight >= localH && localH > 0 {
-		if localH > 16 {
-			fromH = localH - 16
+	if localH > 0 {
+		anchor := localH
+		if peerHeight < anchor {
+			anchor = peerHeight
+		}
+		if anchor > 16 {
+			fromH = anchor - 16
 		} else {
 			fromH = 1
 		}
 	}
 
 	for fromH <= peerHeight {
-		s2, err := n.host.NewStream(ctx, pid, n.proto)
+		batchCtx, batchCancel := context.WithTimeout(n.ctx, 30*time.Second)
+		s2, err := n.host.NewStream(batchCtx, pid, n.proto)
+		batchCancel()
 		if err != nil {
 			return
 		}
-		_ = s2.SetDeadline(time.Now().Add(streamTimeout))
+		_ = s2.SetDeadline(time.Now().Add(30 * time.Second))
 		var req [12]byte
 		binary.LittleEndian.PutUint64(req[:8], fromH)
 		binary.LittleEndian.PutUint32(req[8:12], syncBatchLimit)
