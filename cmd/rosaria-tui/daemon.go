@@ -467,6 +467,15 @@ func (d *Daemon) dispatch(method string, raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if p.Enabled {
+			_, _, netID, err := d.requireWallet()
+			if err != nil {
+				return nil, err
+			}
+			if netID != types.NetworkRegtest {
+				return nil, errors.New("offline wallet mining is disabled on devnet/mainnet; mine on a connected rosariad node")
+			}
+		}
 		d.mu.Lock()
 		d.autoMine = p.Enabled
 		d.mu.Unlock()
@@ -622,9 +631,11 @@ func (d *Daemon) syncWalletState(w *wallet.Wallet, netID uint32) (uint64, error)
 		ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
 		err := w.SyncFromRPC(ctx, rpcURL, rpcTok)
 		cancel()
-		if err == nil {
-			return w.Summary().TipHeight, nil
+		if err != nil {
+			// Do not silently fall back to a stale local DB when a remote node is configured.
+			return 0, fmt.Errorf("sync with node %s failed: %w", rpcURL, err)
 		}
+		return w.Summary().TipHeight, nil
 	}
 	st, err := storage.OpenNetwork(d.dbPath(netID), netID)
 	if err != nil {
@@ -780,6 +791,9 @@ func (d *Daemon) mineOnce() (map[string]any, error) {
 	w, _, netID, err := d.requireWallet()
 	if err != nil {
 		return nil, err
+	}
+	if netID != types.NetworkRegtest {
+		return nil, errors.New("offline wallet mining is disabled on devnet/mainnet; mine on a connected rosariad node")
 	}
 	st, err := storage.OpenNetwork(d.dbPath(netID), netID)
 	if err != nil {

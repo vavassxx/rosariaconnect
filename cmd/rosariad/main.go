@@ -663,6 +663,9 @@ func runNodeMinerLoop(
 		}); err != nil {
 			return
 		}
+		if curH, curHash := st.Tip(); curH != tipH || curHash != tipHash {
+			return
+		}
 		if err := st.ApplyBlock(&blk, subsidy); err != nil {
 			return
 		}

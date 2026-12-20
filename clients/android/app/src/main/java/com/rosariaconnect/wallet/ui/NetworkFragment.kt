@@ -48,7 +48,7 @@ class NetworkFragment : Fragment() {
         mineBox.addView(
             Theme.caption(
                 ctx,
-                "Runs continuous mining in a foreground Keep-Awake service (auto-broadcasts via P2P when embedded node is active).",
+                "Mines on the embedded Full Node only when connected to >= 1 P2P peer (offline fork mining is blocked).",
                 Theme.TextSecondary,
                 13f
             ).apply { setPadding(0, 0, 0, ctx.dp(10)) }
@@ -226,16 +226,18 @@ class NetworkFragment : Fragment() {
                     return@runAsync
                 }
                 val thr = st.optInt("threads", 1)
+                val paused = st.optBoolean("paused", false)
                 val cnt = st.optLong("blocks_mined", 0L)
                 val h = st.optLong("last_height", 0L)
                 val ms = st.optLong("last_elapsed_ms", 0L)
                 val bal = Theme.formatRsria(st.optLong("balance", 0L))
                 val err = st.optString("last_error", "")
+                val stateLabel = if (paused) "PAUSED (waiting for P2P peers)" else "RUNNING ($thr thread(s), Keep-Awake)"
                 mineResultView.text =
-                    "Miner: RUNNING ($thr thread(s), Keep-Awake)\n" +
+                    "Miner: $stateLabel\n" +
                     "Blocks Mined: $cnt • Last Height: #$h (${ms}ms)\n" +
                     "Balance: $bal" +
-                    (if (err.isNotBlank()) "\nLast error: $err" else "")
+                    (if (err.isNotBlank()) "\nStatus: $err" else "")
             },
             onError = { mineResultView.text = "Miner error: ${it.message}" }
         )

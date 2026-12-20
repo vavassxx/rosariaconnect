@@ -15,7 +15,7 @@ struct NetworkView: View {
                         Text("Background CPU Miner (\(repo.networkLabel()))")
                             .font(.headline)
                             .foregroundColor(Theme.textPrimary)
-                        Text("Continuous mining while screen stays awake (auto-broadcasts via P2P if node is running).")
+                        Text("Mines only when embedded Full Node is running and connected to >= 1 P2P peer (offline fork mining is blocked).")
                             .font(.caption)
                             .foregroundColor(Theme.textSecondary)
                         Stepper("Threads: \(repo.minerThreads)", value: $repo.minerThreads, in: 1...8)
@@ -211,10 +211,14 @@ struct NetworkView: View {
             return "Miner: STOPPED"
         }
         let thr = (d["threads"] as? NSNumber)?.intValue ?? 1
+        let paused = (d["paused"] as? Bool) == true
         let cnt = (d["blocks_mined"] as? NSNumber)?.int64Value ?? 0
         let h = (d["last_height"] as? NSNumber)?.int64Value ?? 0
         let ms = (d["last_elapsed_ms"] as? NSNumber)?.int64Value ?? 0
         let bal = (d["balance"] as? NSNumber)?.int64Value ?? 0
-        return "Miner: RUNNING (\(thr) thread(s))\nBlocks: \(cnt) • Last: #\(h) (\(ms)ms)\nBalance: \(Theme.formatRsria(bal))"
+        let err = d["last_error"] as? String ?? ""
+        let header = paused ? "Miner: PAUSED (waiting for peers)" : "Miner: RUNNING (\(thr) thread(s))"
+        let tail = err.isEmpty ? "" : "\nStatus: \(err)"
+        return "\(header)\nBlocks: \(cnt) • Last: #\(h) (\(ms)ms)\nBalance: \(Theme.formatRsria(bal))\(tail)"
     }
 }

@@ -121,4 +121,19 @@ func TestMobileFacadeRoundTrip(t *testing.T) {
 	if !minedBG {
 		t.Fatalf("expected background miner to mine at least 1 regtest block")
 	}
+
+	// Devnet mining must be rejected when offline (no embedded node or 0 connected peers).
+	if _, err := MineNextBlock(bk, "android-pass", dbPath); err == nil {
+		t.Fatalf("expected MineNextBlock on devnet without node to fail")
+	}
+	if _, err := StartBackgroundMiner(bk, "android-pass", dbPath, 1); err == nil {
+		t.Fatalf("expected StartBackgroundMiner on devnet without node to fail")
+	}
+	if _, err := StartNodeAndRelay(bk, "android-pass", dbPath, "/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0", "127.0.0.1:0", "", "", false, false, 0); err != nil {
+		t.Fatalf("StartNodeAndRelay for offline check: %v", err)
+	}
+	defer func() { _ = StopNodeAndRelay() }()
+	if _, err := StartBackgroundMiner(bk, "android-pass", dbPath, 1); err == nil {
+		t.Fatalf("expected StartBackgroundMiner on devnet with 0 peers to fail")
+	}
 }

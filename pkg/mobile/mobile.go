@@ -76,18 +76,36 @@ func SummaryJSON(backupJSON []byte, passphrase string) (string, error) {
 	return string(b), nil
 }
 
-// SyncSummaryJSON opens the local chain SQLite DB, syncs wallet state, and returns updated Summary JSON.
+// withLocalStore runs fn against the running embedded node's store when matching netID,
+// avoiding dual SQLite handles and chain-state drift. Otherwise it opens chainDBPath.
+func withLocalStore(chainDBPath string, netID uint32, fn func(*storage.Store) error) error {
+	nodeMu.Lock()
+	var liveStore *storage.Store
+	if activeNode != nil && activeNode.store != nil && activeNode.netID == netID {
+		liveStore = activeNode.store
+	}
+	nodeMu.Unlock()
+	if liveStore != nil {
+		return fn(liveStore)
+	}
+	st, err := storage.OpenNetwork(chainDBPath, netID)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	return fn(st)
+}
+
+// SyncSummaryJSON opens the local chain SQLite DB (or active embedded node store),
+// syncs wallet state, and returns updated Summary JSON.
 func SyncSummaryJSON(backupJSON []byte, passphrase, chainDBPath string) (string, error) {
 	w, err := wallet.RestoreBackup(backupJSON, passphrase)
 	if err != nil {
 		return "", err
 	}
-	st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
-	if err != nil {
-		return "", err
-	}
-	defer st.Close()
-	if err := w.Sync(st, nil); err != nil {
+	if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+		return w.Sync(st, nil)
+	}); err != nil {
 		return "", err
 	}
 	b, err := json.Marshal(w.Summary())
@@ -97,7 +115,7 @@ func SyncSummaryJSON(backupJSON []byte, passphrase, chainDBPath string) (string,
 	return string(b), nil
 }
 
-// CreateTransferHex syncs with chainDBPath and builds a signed canonical TRANSFER transaction hex.
+// CreateTransferHex syncs with chainDBPath (or active embedded node) and builds a signed canonical TRANSFER transaction hex.
 // When fee == 0, the exact weight-based network minimum fee is calculated automatically.
 func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, fee int64, chainDBPath string) (string, error) {
 	if amount <= 0 || fee < 0 {
@@ -111,12 +129,9 @@ func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, f
 	if err != nil {
 		return "", err
 	}
-	st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
-	if err != nil {
-		return "", err
-	}
-	defer st.Close()
-	if err := w.Sync(st, nil); err != nil {
+	if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+		return w.Sync(st, nil)
+	}); err != nil {
 		return "", err
 	}
 	var tx types.Tx
@@ -131,7 +146,7 @@ func CreateTransferHex(backupJSON []byte, passphrase, toPubHex string, amount, f
 	return hex.EncodeToString(tx.MarshalCanonical()), nil
 }
 
-// CreateBurnHex syncs with chainDBPath and builds a signed canonical BURN transaction hex.
+// CreateBurnHex syncs with chainDBPath (or active embedded node) and builds a signed canonical BURN transaction hex.
 // When fee == 0, the exact weight-based network minimum fee is calculated automatically.
 func CreateBurnHex(backupJSON []byte, passphrase string, amount, fee int64, memo, chainDBPath string) (string, error) {
 	if amount <= 0 || fee < 0 {
@@ -141,12 +156,9 @@ func CreateBurnHex(backupJSON []byte, passphrase string, amount, fee int64, memo
 	if err != nil {
 		return "", err
 	}
-	st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
-	if err != nil {
-		return "", err
-	}
-	defer st.Close()
-	if err := w.Sync(st, nil); err != nil {
+	if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+		return w.Sync(st, nil)
+	}); err != nil {
 		return "", err
 	}
 	var tx types.Tx
@@ -167,19 +179,49 @@ func ValidateAddress(pubHex string) error {
 	return err
 }
 
-// MineNextBlock explicitly mines a single block on chainDBPath for the wallet's primary address.
-// Uses Argon2id for devnet (NetworkTestnet) and sha256d for regtest.
+// MineNextBlock explicitly mines a single block for the wallet's primary address.
+// On devnet/mainnet, mining is rejected unless an embedded P2P node is running and connected
+// to at least one peer, preventing isolated offline forks and node/wallet state drift.
 func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, error) {
 	w, err := wallet.RestoreBackup(backupJSON, passphrase)
 	if err != nil {
 		return "", err
 	}
 	netID := w.Summary().NetworkID
-	st, err := storage.OpenNetwork(chainDBPath, netID)
-	if err != nil {
-		return "", err
+
+	nodeMu.Lock()
+	var liveStore *storage.Store
+	var pool *mempool.Pool
+	var broadcaster *p2p.Node
+	var apiSrv *api.Server
+	if activeNode != nil && activeNode.store != nil && activeNode.netID == netID {
+		liveStore = activeNode.store
+		pool = activeNode.pool
+		broadcaster = activeNode.p2p
+		apiSrv = activeNode.apiSrv
 	}
-	defer st.Close()
+	nodeMu.Unlock()
+
+	if netID != types.NetworkRegtest {
+		if broadcaster == nil || liveStore == nil {
+			return "", errors.New("mobile: mining requires an active embedded P2P node connected to the network")
+		}
+		if broadcaster.Metrics().PeersCount == 0 {
+			return "", errors.New("mobile: cannot mine offline — connect embedded node to at least 1 peer first")
+		}
+	}
+
+	var st *storage.Store
+	if liveStore != nil {
+		st = liveStore
+	} else {
+		opened, err := storage.OpenNetwork(chainDBPath, netID)
+		if err != nil {
+			return "", err
+		}
+		defer opened.Close()
+		st = opened
+	}
 
 	powFn := pow.HashSHA256d
 	if netID == types.NetworkTestnet {
@@ -197,6 +239,17 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 		ts = prevTS
 	}
 
+	var selected []types.Tx
+	var totalFees uint64
+	if pool != nil {
+		for _, cand := range pool.SelectForBlock(weight.MinBlockWeight) {
+			if f, _, vErr := st.ValidateTx(&cand); vErr == nil {
+				selected = append(selected, cand)
+				totalFees += f
+			}
+		}
+	}
+
 	minerPub := w.PrimaryAddress()
 	subsidy := economics.BlockSubsidy(netID, nextH)
 	var hbuf [8]byte
@@ -206,11 +259,14 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 		NetworkID: netID,
 		Type:      types.TxTypeCoinbase,
 		Inputs:    []types.TxInput{{Signature: hbuf[:]}},
-		Outputs:   []types.TxOutput{{Value: subsidy, RecipientPubKey: minerPub[:]}},
+		Outputs:   []types.TxOutput{{Value: subsidy + totalFees, RecipientPubKey: minerPub[:]}},
 	}
 
-	txs := []types.Tx{cb}
-	txids := []types.Hash{cb.TxID()}
+	txs := append([]types.Tx{cb}, selected...)
+	txids := make([]types.Hash, len(txs))
+	for i := range txs {
+		txids[i] = txs[i].TxID()
+	}
 	blk := types.Block{
 		Header: types.BlockHeader{
 			Version:      types.CurrentSchemaVersion,
@@ -233,8 +289,20 @@ func MineNextBlock(backupJSON []byte, passphrase, chainDBPath string) (string, e
 	}
 	elapsedMs := time.Since(start).Milliseconds()
 
+	if curH, curHash := st.Tip(); curH != tipH || curHash != tipHash {
+		return "", errors.New("mobile: chain tip advanced during mining; retry on latest block")
+	}
 	if err := st.ApplyBlock(&blk, subsidy); err != nil {
 		return "", err
+	}
+	if pool != nil {
+		pool.RemoveConfirmed(selected)
+	}
+	if apiSrv != nil {
+		apiSrv.PublishBlock(&blk)
+	}
+	if broadcaster != nil {
+		broadcaster.BroadcastBlock(&blk)
 	}
 	if err := w.Sync(st, nil); err != nil {
 		return "", err
@@ -260,6 +328,7 @@ type bgMinerHandle struct {
 	cancel        context.CancelFunc
 	done          chan struct{}
 	threads       int
+	paused        bool
 	blocksMined   uint64
 	lastHeight    uint64
 	lastHash      string
@@ -274,8 +343,8 @@ var (
 )
 
 // StartBackgroundMiner launches a continuous background CPU mining loop that mines blocks
-// until StopBackgroundMiner is called. If the embedded P2P node is running, mined blocks
-// are applied to its active Store and broadcast to peers automatically.
+// until StopBackgroundMiner is called. On devnet/mainnet, mining requires an active embedded
+// P2P node with >= 1 connected peer and automatically pauses if peers disconnect.
 func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, threads int64) (string, error) {
 	minerMu.Lock()
 	if activeMiner != nil {
@@ -297,6 +366,18 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 	}
 
 	netID := w.Summary().NetworkID
+	if netID != types.NetworkRegtest {
+		nodeMu.Lock()
+		n := activeNode
+		nodeMu.Unlock()
+		if n == nil || n.p2p == nil || n.netID != netID {
+			return "", errors.New("mobile: start embedded Full Node on this network before mining")
+		}
+		if n.p2p.Metrics().PeersCount == 0 {
+			return "", errors.New("mobile: cannot mine offline — connect embedded node to at least 1 peer first")
+		}
+	}
+
 	powFn := pow.HashSHA256d
 	if netID == types.NetworkTestnet {
 		powFn = pow.HashArgon2id
@@ -341,13 +422,43 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 			var pool *mempool.Pool
 			var broadcaster *p2p.Node
 			var apiSrv *api.Server
-			if activeNode != nil && activeNode.store != nil {
+			if activeNode != nil && activeNode.store != nil && activeNode.netID == netID {
 				st = activeNode.store
 				pool = activeNode.pool
 				broadcaster = activeNode.p2p
 				apiSrv = activeNode.apiSrv
 			}
 			nodeMu.Unlock()
+
+			if netID != types.NetworkRegtest {
+				if st == nil || broadcaster == nil {
+					minerMu.Lock()
+					h.paused = true
+					h.lastError = "paused: embedded node is not running"
+					minerMu.Unlock()
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(2 * time.Second):
+						continue
+					}
+				}
+				if broadcaster.Metrics().PeersCount == 0 {
+					minerMu.Lock()
+					h.paused = true
+					h.lastError = "paused: waiting for P2P peers"
+					minerMu.Unlock()
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(2 * time.Second):
+						continue
+					}
+				}
+				minerMu.Lock()
+				h.paused = false
+				minerMu.Unlock()
+			}
 
 			if st != nil && ownStore != nil {
 				_ = ownStore.Close()
@@ -443,6 +554,14 @@ func StartBackgroundMiner(backupJSON []byte, passphrase, chainDBPath string, thr
 			}
 			elapsedMs := time.Since(start).Milliseconds()
 
+			// Discard stale work if the network advanced while we were hashing.
+			if curH, curHash := st.Tip(); curH != tipH || curHash != tipHash {
+				continue
+			}
+			if netID != types.NetworkRegtest && (broadcaster == nil || broadcaster.Metrics().PeersCount == 0) {
+				continue
+			}
+
 			if err := st.ApplyBlock(&blk, subsidy); err != nil {
 				minerMu.Lock()
 				h.lastError = err.Error()
@@ -505,6 +624,7 @@ func minerStatusLocked() string {
 	}
 	b, _ := json.Marshal(map[string]any{
 		"running":         true,
+		"paused":          activeMiner.paused,
 		"threads":         activeMiner.threads,
 		"blocks_mined":    activeMiner.blocksMined,
 		"last_height":     activeMiner.lastHeight,
@@ -659,24 +779,16 @@ func EstimateTransferFeeJSON(backupJSON []byte, passphrase, toPubHex string, amo
 	}
 	rate, minRate := uint64(0), uint64(0)
 	if strings.TrimSpace(rpcURL) != "" {
-		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil && chainDBPath != "" {
-			if st, openErr := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID); openErr == nil {
-				_ = w.Sync(st, nil)
-				_ = st.Close()
-			}
-		} else if err != nil {
+		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil {
 			return "", err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		rate, minRate = wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
 		cancel()
 	} else if chainDBPath != "" {
-		st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
-		if err != nil {
-			return "", err
-		}
-		defer st.Close()
-		if err := w.Sync(st, nil); err != nil {
+		if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+			return w.Sync(st, nil)
+		}); err != nil {
 			return "", err
 		}
 	}
@@ -702,24 +814,16 @@ func EstimateBurnFeeJSON(backupJSON []byte, passphrase string, amount int64, mem
 	}
 	rate, minRate := uint64(0), uint64(0)
 	if strings.TrimSpace(rpcURL) != "" {
-		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil && chainDBPath != "" {
-			if st, openErr := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID); openErr == nil {
-				_ = w.Sync(st, nil)
-				_ = st.Close()
-			}
-		} else if err != nil {
+		if err := hydrateWalletFromRemote(w, rpcURL, rpcToken); err != nil {
 			return "", err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		rate, minRate = wallet.FetchFeeRate(ctx, rpcURL, rpcToken)
 		cancel()
 	} else if chainDBPath != "" {
-		st, err := storage.OpenNetwork(chainDBPath, w.Summary().NetworkID)
-		if err != nil {
-			return "", err
-		}
-		defer st.Close()
-		if err := w.Sync(st, nil); err != nil {
+		if err := withLocalStore(chainDBPath, w.Summary().NetworkID, func(st *storage.Store) error {
+			return w.Sync(st, nil)
+		}); err != nil {
 			return "", err
 		}
 	}
@@ -890,6 +994,7 @@ func PostCallbackJSON(callbackURL, payloadJSON string) error {
 
 type nodeRelayHandle struct {
 	cancel   context.CancelFunc
+	netID    uint32
 	store    *storage.Store
 	pool     *mempool.Pool
 	p2p      *p2p.Node
@@ -1050,6 +1155,7 @@ func StartNodeAndRelay(
 
 	activeNode = &nodeRelayHandle{
 		cancel:   cancel,
+		netID:    netID,
 		store:    st,
 		pool:     pool,
 		p2p:      p2pNode,

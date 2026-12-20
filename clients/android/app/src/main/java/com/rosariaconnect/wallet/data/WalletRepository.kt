@@ -217,12 +217,9 @@ class WalletRepository(private val ctx: Context) {
     fun syncLocal(): WalletSummary {
         val pass = requirePass()
         val backup = walletFile.readBytes()
+        // Never silently mix remote node state with an unrelated local chain DB.
         val rawStr = if (rpcUrl.isNotBlank()) {
-            try {
-                Mobile.syncRemoteSummaryJSON(backup, pass, rpcUrl, rpcToken)
-            } catch (_: Throwable) {
-                Mobile.syncSummaryJSON(backup, pass, chainDbFile().absolutePath)
-            }
+            Mobile.syncRemoteSummaryJSON(backup, pass, rpcUrl, rpcToken)
         } else {
             Mobile.syncSummaryJSON(backup, pass, chainDbFile().absolutePath)
         }
@@ -249,12 +246,8 @@ class WalletRepository(private val ctx: Context) {
         val pass = requirePass()
         Mobile.validateAddress(toPubHex.trim())
         val backup = walletFile.readBytes()
-        val txHex = if (broadcast && rpcUrl.isNotBlank()) {
-            try {
-                Mobile.createRemoteTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, rpcUrl, rpcToken)
-            } catch (_: Throwable) {
-                Mobile.createTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, chainDbFile().absolutePath)
-            }
+        val txHex = if (rpcUrl.isNotBlank()) {
+            Mobile.createRemoteTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, rpcUrl, rpcToken)
         } else {
             Mobile.createTransferHex(backup, pass, toPubHex.trim(), amountBase, feeBase, chainDbFile().absolutePath)
         }
@@ -272,12 +265,8 @@ class WalletRepository(private val ctx: Context) {
     fun burnCoins(amountBase: Long, feeBase: Long, memo: String, broadcast: Boolean): Pair<String, String?> {
         val pass = requirePass()
         val backup = walletFile.readBytes()
-        val txHex = if (broadcast && rpcUrl.isNotBlank()) {
-            try {
-                Mobile.createRemoteBurnHex(backup, pass, amountBase, feeBase, memo, rpcUrl, rpcToken)
-            } catch (_: Throwable) {
-                Mobile.createBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().absolutePath)
-            }
+        val txHex = if (rpcUrl.isNotBlank()) {
+            Mobile.createRemoteBurnHex(backup, pass, amountBase, feeBase, memo, rpcUrl, rpcToken)
         } else {
             Mobile.createBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().absolutePath)
         }
@@ -401,6 +390,16 @@ class WalletRepository(private val ctx: Context) {
 
     fun startBackgroundMinerService() {
         val pass = requirePass()
+        val netId = cachedSummary?.networkId ?: preferredNetworkId
+        if (netId != 3L) {
+            val st = nodeRelayStatus()
+            if (!st.optBoolean("running", false)) {
+                error("Start embedded Full Node first — offline wallet mining is disabled")
+            }
+            if (st.optInt("peers_count", 0) <= 0) {
+                error("Connect embedded Full Node to at least 1 P2P peer before mining")
+            }
+        }
         val intent = Intent(ctx, NodeForegroundService::class.java).apply {
             action = NodeForegroundService.ACTION_START_MINER
             putExtra(NodeForegroundService.EXTRA_BACKUP, walletFile.readBytes())

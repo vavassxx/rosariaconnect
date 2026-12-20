@@ -37,6 +37,9 @@ func TestDaemonLifecycleMineAndNotifications(t *testing.T) {
 	}, &st); err != nil {
 		t.Fatalf("create_wallet: %v", err)
 	}
+	if err := CallDaemon(sock, "set_config", map[string]any{"rpc_url": ""}, &st); err != nil {
+		t.Fatalf("clear rpc_url for local regtest: %v", err)
+	}
 	if !st.HasWallet || !st.Unlocked || st.Address == "" {
 		t.Fatalf("expected unlocked wallet, got %+v", st)
 	}
@@ -116,5 +119,44 @@ func TestParseAndFormatRsria(t *testing.T) {
 	}
 	if got := formatRsria(v); got != "1.25 RSRIA" {
 		t.Fatalf("formatRsria=%q", got)
+	}
+}
+
+func TestDaemonBlocksDevnetOfflineMiningAndStaleFallback(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "devnet.sock")
+
+	d, err := NewDaemon(dir, sock)
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer d.Close()
+
+	var seed string
+	if err := CallDaemon(sock, "gen_seed", nil, &seed); err != nil {
+		t.Fatalf("gen_seed: %v", err)
+	}
+	var st StatusView
+	if err := CallDaemon(sock, "create_wallet", map[string]any{
+		"seed":   seed,
+		"pass":   "secret123",
+		"devnet": true,
+	}, &st); err != nil {
+		t.Fatalf("create_wallet: %v", err)
+	}
+	if err := CallDaemon(sock, "mine_once", nil, nil); err == nil {
+		t.Fatalf("expected devnet offline mine_once to fail")
+	}
+	if err := CallDaemon(sock, "set_auto_mine", map[string]bool{"enabled": true}, nil); err == nil {
+		t.Fatalf("expected devnet offline set_auto_mine to fail")
+	}
+	if err := CallDaemon(sock, "set_config", map[string]any{"rpc_url": "http://127.0.0.1:1"}, &st); err != nil {
+		t.Fatalf("set_config: %v", err)
+	}
+	if err := CallDaemon(sock, "sync", nil, &st); err == nil {
+		t.Fatalf("expected sync with unreachable RPC to fail instead of falling back to stale local DB")
 	}
 }

@@ -183,8 +183,9 @@ final class WalletRepository: ObservableObject {
         let backup = try Data(contentsOf: walletFile)
         let prevBal = summary?.balance ?? 0
         let sumStr: String
-        if !rpcUrl.isEmpty, let remote = try? callGo({ MobileSyncRemoteSummaryJSON(backup, pass, rpcUrl, rpcToken, $0) }) {
-            sumStr = remote
+        if !rpcUrl.isEmpty {
+            // Never silently mix remote node state with an unrelated local chain DB.
+            sumStr = try callGo { MobileSyncRemoteSummaryJSON(backup, pass, rpcUrl, rpcToken, $0) }
         } else {
             sumStr = try callGo { MobileSyncSummaryJSON(backup, pass, chainDbFile().path, $0) }
         }
@@ -214,9 +215,8 @@ final class WalletRepository: ObservableObject {
         let backup = try Data(contentsOf: walletFile)
         let trimmedTo = toPubHex.trimmingCharacters(in: .whitespaces)
         let txHex: String
-        if broadcast && !rpcUrl.isEmpty,
-           let remoteTx = try? callGo({ MobileCreateRemoteTransferHex(backup, pass, trimmedTo, amountBase, feeBase, rpcUrl, rpcToken, $0) }) {
-            txHex = remoteTx
+        if !rpcUrl.isEmpty {
+            txHex = try callGo { MobileCreateRemoteTransferHex(backup, pass, trimmedTo, amountBase, feeBase, rpcUrl, rpcToken, $0) }
         } else {
             txHex = try callGo { MobileCreateTransferHex(backup, pass, trimmedTo, amountBase, feeBase, chainDbFile().path, $0) }
         }
@@ -242,9 +242,8 @@ final class WalletRepository: ObservableObject {
         let pass = try requirePass()
         let backup = try Data(contentsOf: walletFile)
         let txHex: String
-        if broadcast && !rpcUrl.isEmpty,
-           let remoteTx = try? callGo({ MobileCreateRemoteBurnHex(backup, pass, amountBase, feeBase, memo, rpcUrl, rpcToken, $0) }) {
-            txHex = remoteTx
+        if !rpcUrl.isEmpty {
+            txHex = try callGo { MobileCreateRemoteBurnHex(backup, pass, amountBase, feeBase, memo, rpcUrl, rpcToken, $0) }
         } else {
             txHex = try callGo { MobileCreateBurnHex(backup, pass, amountBase, feeBase, memo, chainDbFile().path, $0) }
         }
@@ -466,9 +465,8 @@ final class WalletRepository: ObservableObject {
             // 0 delegates exact weight-based network fee calculation to Go wallet core.
             let fee: Int64 = overrideFee > 0 ? overrideFee : (link.fee > 0 ? link.fee : 0)
             let txHex: String
-            if !rpcUrl.isEmpty,
-               let remoteTx = try? callGo({ MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }) {
-                txHex = remoteTx
+            if !rpcUrl.isEmpty {
+                txHex = try callGo { MobileCreateRemoteTransferHex(backup, pass, link.to, units, fee, rpcUrl, rpcToken, $0) }
             } else {
                 txHex = try callGo {
                     MobileCreateTransferHex(backup, pass, link.to, units, fee, chainDbFile().path, $0)
